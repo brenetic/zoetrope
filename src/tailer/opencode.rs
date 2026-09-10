@@ -23,9 +23,10 @@ use std::time::Duration;
 
 use tokio::sync::mpsc;
 
+use crate::fact::Statement;
 use crate::opencode::{self, db::OpencodeDb};
 
-use super::{Flow, TailRequest, UiEvent, Update};
+use super::{Flow, TailRequest, UiEvent};
 
 /// Poll interval for the opencode watermark. Matches the JSONL tailer's cadence.
 const POLL_INTERVAL: Duration = Duration::from_millis(300);
@@ -164,7 +165,7 @@ pub(crate) async fn run_opencode(
                 // was updated in place (a tool `running` → `completed`) re-folds
                 // cleanly; we bound the batch by timestamp so we don't resend the
                 // whole history each tick.
-                let updates: Vec<Update> = match load_tree_sync(&db, &session_id) {
+                let statements: Vec<Statement> = match load_tree_sync(&db, &session_id) {
                     Loaded::Replay(items, _) => items
                         .into_iter()
                         .filter(|it| match (it.ts(), sent_through) {
@@ -172,17 +173,24 @@ pub(crate) async fn run_opencode(
                             (Some(_), None) => true,
                             _ => false,
                         })
-                        .map(|it| it.update)
+                        .map(|it| Statement {
+                            at: it.ts(),
+                            facts: it.facts,
+                        })
                         .collect(),
                     _ => Vec::new(),
                 };
 
-                if !updates.is_empty() {
-                    sent_through = updates.iter().filter_map(update_ts).max().or(sent_through);
+                if !statements.is_empty() {
+                    sent_through = statements
+                        .iter()
+                        .filter_map(|s| s.at)
+                        .max()
+                        .or(sent_through);
                     if ui_tx
                         .send(UiEvent::Batch {
                             session_id: session_id.clone(),
-                            updates,
+                            statements,
                         })
                         .await
                         .is_err()
@@ -215,14 +223,6 @@ pub(crate) async fn run_opencode(
 /// The newest resolved timestamp across a set of replay items.
 fn max_ts(items: &[super::ReplayItem]) -> Option<chrono::DateTime<chrono::Utc>> {
     items.iter().filter_map(|i| i.ts()).max()
-}
-
-/// The envelope timestamp of an update, for advancing the live sent-mark.
-fn update_ts(update: &Update) -> Option<chrono::DateTime<chrono::Utc>> {
-    match update {
-        Update::Entry { entry, .. } => super::entry_timestamp(entry),
-        Update::SubagentMeta { .. } => None,
-    }
 }
 
 /// The outcome of a synchronous DB load, ready to send without holding the

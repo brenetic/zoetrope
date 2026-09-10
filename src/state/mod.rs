@@ -8,6 +8,7 @@
 
 pub mod graph;
 pub mod info;
+pub mod render;
 pub mod session;
 pub mod timeline;
 
@@ -103,6 +104,40 @@ impl CameraGlide {
     }
 }
 
+/// Items folded between two rungs of the snapshot ladder.
+///
+/// The trade is latency against memory: a backward seek re-folds at most this
+/// many items, and the ladder holds `folded / STRIDE` rungs. Snapshots are
+/// cheap because [`SessionModel`] is built from persistent collections — a rung
+/// shares structure with its neighbours instead of copying the model.
+///
+/// Read the stride off `drag_10_back`, not off a single seek: it keeps improving
+/// as the stride shrinks, while `back_to_50pct` and `back_one_hop` appear to
+/// plateau only because one fixed target sits an arbitrary distance from its
+/// rung. The drag averages over positions.
+///
+/// 1024 keeps a hop under a millisecond even on the pathological bench scale
+/// (~31k items, 293 agents), where what is left is `resync` rather than the
+/// fold, so shrinking further spends memory against a cost the fold no longer
+/// dominates.
+const SNAPSHOT_STRIDE: usize = 1024;
+
+/// A folded model captured at a known point on the timeline.
+struct Snapshot {
+    /// How many items were folded into `model`.
+    folded: usize,
+    /// The [`Timeline::generation`] this was taken under. A rung from an older
+    /// generation describes a prefix that no longer exists — see the field's
+    /// docs — and must be discarded rather than restored.
+    generation: u64,
+    /// The model as of `folded` items. Restoring it is a clone, which is O(1).
+    ///
+    /// This includes derived projections (liveness, workflow rollups) as they
+    /// stood when the rung was taken, which are meaningless at a different
+    /// playhead — every restore re-runs them via `resync`.
+    model: SessionModel,
+}
+
 /// The central application state, owned by the single UI task.
 pub struct App {
     /// The rendered flow graph (agent cards + step edges).
@@ -179,6 +214,9 @@ pub struct App {
     /// costs ONE seek (a backward seek rebuilds the whole model), not one per
     /// mouse event.
     pub pending_seek: Option<f64>,
+    /// Ladder of folded-model snapshots, ascending by `folded`, used to start a
+    /// backward seek near its target instead of re-folding from item zero.
+    snapshots: Vec<Snapshot>,
 }
 
 impl App {
@@ -209,6 +247,7 @@ impl App {
             show_info: false,
             pending_center: None,
             pending_seek: None,
+            snapshots: Vec::new(),
         }
     }
 
@@ -269,12 +308,14 @@ impl App {
             .timeline
             .items
             .iter()
-            .filter_map(|i| match &i.update {
-                crate::tailer::Update::Entry {
-                    source: crate::tailer::Source::Main,
-                    entry: crate::transcript::Entry::User(e),
-                } if e.is_human_prompt() => i.ts().or(e.envelope.timestamp),
-                _ => None,
+            .filter_map(|i| {
+                i.facts
+                    .iter()
+                    .find(|f| {
+                        matches!(f.kind, crate::fact::FactKind::Prompt(_))
+                            && f.agent.as_deref() == Some(session::MAIN_ID)
+                    })
+                    .and_then(|f| i.ts().or(f.ts))
             })
             .collect();
         bounds.sort_unstable();
@@ -316,22 +357,23 @@ impl App {
         match event {
             UiEvent::Batch {
                 session_id,
-                updates,
+                statements,
             } => {
                 if !self.is_current(&session_id) {
                     return;
                 }
                 // Route untimed session-level metadata to the info store; only
                 // real activity (timestamped / dated) goes on the timeline.
-                let mut activity = Vec::with_capacity(updates.len());
-                for update in updates {
-                    if let crate::tailer::Update::Entry { entry, .. } = &update
-                        && entry.is_timeline_noise()
-                    {
-                        self.session_info.apply(entry);
+                let mut activity = Vec::with_capacity(statements.len());
+                for statement in statements {
+                    if statement.is_session_meta() {
+                        statement
+                            .facts
+                            .iter()
+                            .for_each(|f| self.session_info.apply(f));
                         continue;
                     }
-                    activity.push(update);
+                    activity.push(statement);
                 }
                 // Stamp freshness for the emergent "live" state.
                 self.last_batch_at = Some(web_time::Instant::now());
@@ -339,16 +381,39 @@ impl App {
                 // moves the cursor.
                 let following = self.timeline.following();
                 if following {
-                    // The model is order-independent, so apply the new updates
-                    // DIRECTLY (their position in the now-ts-sorted `items` is
-                    // irrelevant) — out-of-order live arrivals never force a
-                    // rebuild. Then mark the whole stream folded.
-                    let mut structural = false;
-                    for update in &activity {
-                        structural |= self.session.apply_update(update);
-                    }
-                    self.timeline.append_live(activity);
-                    self.timeline.folded = self.timeline.items.len();
+                    // Attach: nothing is folded yet, so the whole backfill
+                    // arrives as one batch. Fold it BY INDEX, which walks the
+                    // sorted prefix and leaves a rung every stride — the direct
+                    // apply below jumps `folded` straight to the edge, so the
+                    // only rung it can ever take sits at the edge, and the very
+                    // first backward seek would fold from item zero.
+                    //
+                    // Safe only here: an incremental batch can re-sort an item
+                    // in BELOW `folded`, which an index fold from `folded` would
+                    // skip. At zero there is no prefix to skip.
+                    let structural = if self.timeline.folded == 0 {
+                        self.timeline.append_live(activity);
+                        let to = self.timeline.items.len();
+                        let structural = self.fold_range(0, to);
+                        self.timeline.folded = to;
+                        structural
+                    } else {
+                        // The model is order-independent, so apply the new
+                        // updates DIRECTLY (their position in the now-ts-sorted
+                        // `items` is irrelevant) — out-of-order live arrivals
+                        // never force a rebuild. Then mark the whole stream
+                        // folded.
+                        let mut structural = false;
+                        for statement in &activity {
+                            for fact in &statement.facts {
+                                structural |= self.session.apply_fact(fact);
+                            }
+                        }
+                        self.timeline.append_live(activity);
+                        self.timeline.folded = self.timeline.items.len();
+                        structural
+                    };
+                    self.note_fold();
                     self.commit_fold(structural);
                 } else {
                     // Scrubbed back: new live data extends the (sorted) timeline
@@ -395,6 +460,10 @@ impl App {
                 self.current_session_id = session_id.clone();
                 self.session = SessionModel::new(session_id);
                 self.flow = graph::new_flow();
+                // A different session (or a truncated one) shares nothing with
+                // the rungs we hold, and a fresh `Timeline` restarts the
+                // generation counter — so they cannot be told apart by it.
+                self.snapshots.clear();
                 // A reset is a fresh live timeline (only live emits resets — the
                 // initial announce, truncation, or auto-switch). Replay arrives
                 // via ReplayLoaded, never a reset.
@@ -425,12 +494,95 @@ impl App {
         if target <= self.timeline.folded {
             return;
         }
-        let mut structural = false;
-        for i in self.timeline.folded..target {
-            structural |= self.session.apply_update(&self.timeline.items[i].update);
-        }
+        let structural = self.fold_range(self.timeline.folded, target);
         self.timeline.folded = target;
         self.commit_fold(structural);
+    }
+
+    /// Fold `items[from..to]` into the model, taking a ladder rung every
+    /// [`SNAPSHOT_STRIDE`] items. Returns whether anything structural changed.
+    ///
+    /// Rungs are taken INSIDE the loop, not after it: a jump straight to the
+    /// live edge folds the whole timeline in one call, and a ladder that only
+    /// recorded where each fold *ended* would hold a single rung at the edge —
+    /// useless for seeking backward, which needs a rung at or before its target.
+    fn fold_range(&mut self, from: usize, to: usize) -> bool {
+        let generation = self.timeline.generation;
+        self.drop_stale_rungs(generation);
+        let mut structural = false;
+        for i in from..to {
+            for fact in &self.timeline.items[i].facts {
+                structural |= self.session.apply_fact(fact);
+            }
+            self.maybe_snapshot(i + 1, generation);
+        }
+        structural
+    }
+
+    /// Record a ladder rung for a fold that did not go through
+    /// [`fold_range`](Self::fold_range) — the live `Batch` path, which applies
+    /// updates directly (the model is order-independent) and jumps `folded` to
+    /// the edge. Successive batches leave rungs roughly a stride apart, which
+    /// is what a later backward seek restores from.
+    fn note_fold(&mut self) {
+        let generation = self.timeline.generation;
+        self.drop_stale_rungs(generation);
+        self.maybe_snapshot(self.timeline.folded, generation);
+    }
+
+    /// Push a rung if `folded` is a full stride past the nearest rung below it.
+    ///
+    /// Shared by both fold paths so the cadence cannot drift between them.
+    ///
+    /// Measured against the nearest rung at or below `folded`, not the last one
+    /// in the vec: with a rung already at the live edge, comparing against the
+    /// last would refuse every rung beneath it, so a fold that walks the early
+    /// timeline could never leave a ladder behind and each backward seek would
+    /// re-fold from zero.
+    fn maybe_snapshot(&mut self, folded: usize, generation: u64) {
+        let at = self.snapshots.partition_point(|s| s.folded <= folded);
+        let below = at.checked_sub(1).map_or(0, |i| self.snapshots[i].folded);
+        if folded >= below + SNAPSHOT_STRIDE {
+            self.snapshots.insert(
+                at,
+                Snapshot {
+                    folded,
+                    generation,
+                    model: self.session.clone(),
+                },
+            );
+            // This rung folds the prefix as it stands NOW, so every re-sort
+            // recorded so far is already baked into it — including the ones
+            // that predate the whole ladder (a replay load moves every index).
+            // Leaving them pending would make the next prune apply them to
+            // rungs they cannot possibly invalidate, and the ladder would
+            // collapse to a single rung on the first out-of-order batch.
+            self.timeline.take_disturbance();
+        }
+    }
+
+    /// Reconcile the ladder with a re-sorted or replaced item list.
+    ///
+    /// A rung describes `items[0..folded]`, so it survives exactly as long as
+    /// that prefix does. The timeline reports how much of it the re-sorts left
+    /// alone ([`Timeline::take_disturbance`]); rungs below that line are still
+    /// accurate and are re-stamped to the new generation instead of thrown
+    /// away. That distinction is what keeps the ladder alive on a live session:
+    /// a subagent's entries arriving a moment out of order re-sort the tail on
+    /// most batches, and voiding the whole ladder there left every backward
+    /// seek folding from item zero, which is the case it exists for.
+    fn drop_stale_rungs(&mut self, generation: u64) {
+        if self
+            .snapshots
+            .last()
+            .is_some_and(|s| s.generation != generation)
+        {
+            let stable = self.timeline.take_disturbance();
+            self.snapshots.retain(|s| s.folded <= stable);
+            for rung in &mut self.snapshots {
+                rung.generation = generation;
+            }
+        }
     }
 
     /// Post-apply step shared by `fold_to` (forward, index-based — replay pacing
@@ -530,9 +682,7 @@ impl App {
         if target < self.timeline.folded {
             self.rebuild_to(target);
         } else {
-            for i in self.timeline.folded..target {
-                self.session.apply_update(&self.timeline.items[i].update);
-            }
+            self.fold_range(self.timeline.folded, target);
             self.timeline.folded = target;
             self.resync();
         }
@@ -554,38 +704,56 @@ impl App {
 
     /// Rebuild the model and graph from scratch by re-folding `items[0..target]`
     /// into a fresh [`SessionModel`] — the only way to move the playhead
-    /// *backward* (folding is forward-only). Preserves view state across the
-    /// rebuild: node positions (the user's arrangement / a stable layout) and
-    /// the selected node are carried over by id.
+    /// *backward* (folding is forward-only). The `Flow` is patched rather than
+    /// rebuilt, so node positions (the user's arrangement / a stable layout),
+    /// the viewport and the selection are never disturbed in the first place.
     fn rebuild_to(&mut self, target: usize) {
-        // Snapshot view state to carry across the wipe.
-        let selected = self.selected_agent_id();
-        // The camera/viewport (pan + zoom) is the user's — a fresh `Flow` would
-        // reset it to the origin, snapping the graph on every backward seek even
-        // in Manual/Overview. Carry it across.
-        let viewport = self.flow.viewport;
-        let positions: std::collections::HashMap<String, (f64, f64)> = self
-            .flow
-            .nodes()
-            .map(|n| (n.id.clone(), (n.position.x, n.position.y)))
-            .collect();
+        // Start from the newest ladder rung at or before the target instead of
+        // from item zero. Restoring a rung is a clone of a persistent model —
+        // O(1) — so the fold that follows is bounded by SNAPSHOT_STRIDE rather
+        // than by how far back the user seeked.
+        let generation = self.timeline.generation;
+        self.drop_stale_rungs(generation);
+        let resume = self
+            .snapshots
+            .iter()
+            .rev()
+            .find(|s| s.folded <= target)
+            .map(|s| (s.model.clone(), s.folded));
+        let (model, start) = match resume {
+            Some((model, folded)) => (model, folded),
+            None => (SessionModel::new(self.current_session_id.clone()), 0),
+        };
 
-        // Fresh model + flow, re-fold the prefix.
-        self.session = SessionModel::new(self.current_session_id.clone());
-        self.flow = graph::new_flow();
-        for i in 0..target {
-            self.session.apply_update(&self.timeline.items[i].update);
-        }
+        // Keep the model we are replacing, to work out what left the canvas.
+        let previous = std::mem::replace(&mut self.session, model);
+        // Re-folding also rebuilds the ladder above `start`, so a scrub that
+        // walks backward repeatedly keeps finding rungs near where it lands.
+        self.fold_range(start, target);
         self.timeline.folded = target;
-        self.resync();
 
-        // Carry the arrangement + selection + viewport across so a seek doesn't
-        // jump the layout or the camera.
-        graph::restore_positions(&mut self.flow, &positions);
-        self.flow.viewport = viewport;
-        if let Some(id) = selected {
-            self.flow.select_node(&id);
-        }
+        // Seeking back can only REMOVE agents (a fold never un-spawns one that
+        // the earlier prefix already had), and `sync` adds and updates but never
+        // removes — so taking those few nodes off the canvas is the whole
+        // difference between here and a full rebuild.
+        //
+        // `OrdMap::diff` skips subtrees the two models share, and they share
+        // almost everything: the new model is a rung cloned from this very
+        // lineage. So this costs what actually changed, not what exists.
+        let departed: Vec<String> = previous
+            .agents
+            .diff(&self.session.agents)
+            .filter_map(|change| match change {
+                imbl::ordmap::DiffItem::Remove(id, _) => Some(id.clone()),
+                _ => None,
+            })
+            .collect();
+        graph::remove_agents(&mut self.flow, &departed);
+
+        // No flow wipe, so node positions, the viewport and the selection all
+        // survive on their own — none of it has to be captured and restored
+        // around a teardown any more.
+        self.resync();
     }
 
     /// Roll workflow-group status up from children, then project the model onto
@@ -594,7 +762,7 @@ impl App {
     /// group would otherwise render Running with an animated edge until the next
     /// batch). Returns whether the sync changed graph structure.
     fn resync(&mut self) -> bool {
-        self.session.recompute_workflow_status();
+        self.session.recompute_group_status();
         // Interactive sidechains (forks) derive liveness against the timeline's
         // "now": wall clock at a live edge, the playhead when replaying or
         // scrubbed back (so the as-of-then state shows, no wall-clock bleed).
@@ -643,7 +811,7 @@ impl App {
     pub fn status_tick(&mut self) {
         let now = self.timeline.now_reference();
         if self.session.recompute_liveness(now) {
-            self.session.recompute_workflow_status();
+            self.session.recompute_group_status();
             // Status flips never change topology, so this is a content-only sync;
             // layout stays user-driven (no auto-relayout — see `resync`).
             graph::sync(&mut self.flow, &self.session, false);
@@ -766,6 +934,17 @@ impl App {
         self.flow.selected_nodes().next().map(|n| n.id.clone())
     }
 
+    /// Drop every ladder rung, keeping the folded model and the canvas.
+    ///
+    /// A bench hook, not a feature: pricing the ladder means reading the heap
+    /// with the rungs and again without them, and the ladder is private. Hidden
+    /// from the docs so it is no part of the published API's contract. The
+    /// next fold or backward seek simply starts a fresh ladder.
+    #[doc(hidden)]
+    pub fn drop_snapshot_ladder(&mut self) {
+        self.snapshots.clear();
+    }
+
     /// Unified play/pause (`space`) that works from any state — **including at a
     /// live edge**:
     /// - **playing** (following the edge, not paused) → park at the current
@@ -823,11 +1002,13 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tailer::{UiEvent, Update};
-    use crate::transcript::SubagentMeta;
+    use crate::fact::Statement;
+    use crate::provider::claude::wire::SubagentMeta;
+    use crate::provider::claude::{Record, Source};
+    use crate::tailer::UiEvent;
 
-    fn meta_update(agent_id: &str) -> Update {
-        Update::SubagentMeta {
+    fn meta_update(agent_id: &str) -> Statement {
+        Record::Meta {
             agent_id: agent_id.to_string(),
             workflow: None,
             meta: SubagentMeta {
@@ -837,6 +1018,8 @@ mod tests {
                 stopped_by_user: None,
             },
         }
+        .statement()
+        .unwrap()
     }
 
     #[test]
@@ -855,7 +1038,7 @@ mod tests {
         // A batch from the new session must be accepted, not dropped.
         app.handle_ui_event(UiEvent::Batch {
             session_id: "NEW".into(),
-            updates: vec![meta_update("newsub")],
+            statements: vec![meta_update("newsub")],
         });
         assert!(
             app.session.agent("newsub").is_some(),
@@ -881,7 +1064,7 @@ mod tests {
         let mut app = App::new("s".into(), Mode::Live);
         app.handle_ui_event(UiEvent::Batch {
             session_id: "s".into(),
-            updates: vec![meta_update("sub1")],
+            statements: vec![meta_update("sub1")],
         });
         assert!(
             app.chips.is_seeded(),
@@ -892,7 +1075,7 @@ mod tests {
         let mut replay = App::new("s".into(), Mode::Replay);
         replay.handle_ui_event(UiEvent::Batch {
             session_id: "s".into(),
-            updates: vec![meta_update("sub1")],
+            statements: vec![meta_update("sub1")],
         });
         assert!(!replay.chips.is_seeded());
     }
@@ -915,7 +1098,7 @@ mod tests {
         // A genuine reset (graph populated) still resets the view.
         app.handle_ui_event(UiEvent::Batch {
             session_id: "s".into(),
-            updates: vec![meta_update("sub1")],
+            statements: vec![meta_update("sub1")],
         });
         app.handle_ui_event(UiEvent::SessionReset {
             session_id: "s".into(),
@@ -930,7 +1113,7 @@ mod tests {
         // Seed chips (live mode first batch) then deliver an agent.
         app.handle_ui_event(UiEvent::Batch {
             session_id: "s".into(),
-            updates: vec![meta_update("sub1")],
+            statements: vec![meta_update("sub1")],
         });
         // Simulate a moment with no selection (e.g. just after a reset).
         app.flow.clear_selection();
@@ -949,7 +1132,7 @@ mod tests {
         let mut app = App::new("CURRENT".into(), Mode::Live);
         app.handle_ui_event(UiEvent::Batch {
             session_id: "STALE".into(),
-            updates: vec![meta_update("ghost")],
+            statements: vec![meta_update("ghost")],
         });
         assert!(
             app.session.agent("ghost").is_none(),
@@ -993,7 +1176,7 @@ mod tests {
         let t: chrono::DateTime<chrono::Utc> = "2026-06-05T10:00:00.000Z".parse().unwrap();
         app.handle_ui_event(UiEvent::ReplayLoaded {
             session_id: "s".into(),
-            items: vec![ReplayItem::at(Some(t), meta_update("sub1"))],
+            items: vec![ReplayItem::at(Some(t), meta_update("sub1").facts)],
             speed: 8.0,
             info: Default::default(),
         });
@@ -1049,14 +1232,270 @@ mod tests {
         assert!(app.camera_glide.is_none(), "user pan must cancel the glide");
     }
 
+    /// A live attach ships the whole backfill as ONE batch, which is the case
+    /// the ladder is least able to help with and most needs to: the live path
+    /// applies updates directly and jumps `folded` to the edge, so the only
+    /// rung ever taken sits AT the edge — and a backward seek finds nothing at
+    /// or before its target and folds from item zero, exactly as if there were
+    /// no ladder at all.
+    #[test]
+    fn a_live_attach_leaves_a_usable_ladder() {
+        let t0: chrono::DateTime<chrono::Utc> = "2026-06-05T10:00:00.000Z".parse().unwrap();
+        let n = SNAPSHOT_STRIDE * 3;
+        let mut app = App::new("s".to_string(), Mode::Live);
+        app.handle_ui_event(UiEvent::Batch {
+            session_id: "s".into(),
+            statements: (0..n)
+                .filter_map(|i| {
+                    Record::Entry {
+                        source: Source::Main,
+                        entry: crate::provider::claude::wire::parse_line(&format!(
+                            r#"{{"type":"user","uuid":"u{i}","parentUuid":null,"timestamp":"{}","message":{{"role":"user","content":"hi"}}}}"#,
+                            (t0 + chrono::Duration::seconds(i as i64)).to_rfc3339()
+                        ))
+                        .unwrap(),
+                    }
+                    .statement()
+                })
+                .collect(),
+        });
+        assert_eq!(app.timeline.folded, n, "the backfill folded to the edge");
+        assert!(
+            app.snapshots.iter().any(|s| s.folded <= n / 2),
+            "no rung at or before mid-timeline: {:?}",
+            app.snapshots.iter().map(|s| s.folded).collect::<Vec<_>>()
+        );
+    }
+
+    /// The ladder is only allowed to be FASTER. Restoring a rung and folding
+    /// forward from it must land on exactly the model a from-scratch rebuild
+    /// would produce — otherwise a backward seek silently shows a different
+    /// session than the same seek did yesterday.
+    /// Seeking back patches the canvas instead of rebuilding it: agents that do
+    /// not exist yet at the target leave, and everything the old teardown had to
+    /// capture and restore by hand — node positions, the viewport, the
+    /// selection — survives because nothing is thrown away.
+    #[test]
+    fn seeking_back_patches_the_canvas_instead_of_rebuilding_it() {
+        let t0: chrono::DateTime<chrono::Utc> = "2026-06-05T10:00:00.000Z".parse().unwrap();
+        let mut app = App::new("focused".to_string(), Mode::Replay);
+        app.handle_ui_event(UiEvent::ReplayLoaded {
+            session_id: "focused".into(),
+            items: (0..6)
+                .map(|i| {
+                    crate::tailer::ReplayItem::at(
+                        Some(t0 + chrono::Duration::seconds(i as i64)),
+                        meta_update(&format!("sub{i}")).facts,
+                    )
+                })
+                .collect(),
+            speed: 8.0,
+            info: Default::default(),
+        });
+        app.go_live();
+
+        let early = "sub1";
+        let late = "sub5";
+        assert!(app.flow.node(late).is_some(), "precondition: sub5 exists");
+
+        // Arrange the canvas the way a user would: drag a node, pan, select.
+        app.flow
+            .set_node_positions(std::iter::once((early, (123.0, 456.0))));
+        app.flow.zoom_to(2.5);
+        let viewport = app.flow.viewport;
+        app.flow.select_node(early);
+
+        // Seek back to before sub5 (and sub4, sub3…) were ever spawned.
+        app.seek_to_fraction(2.0 / 6.0);
+
+        assert!(
+            app.flow.node(late).is_none(),
+            "an agent that does not exist at this playhead must leave the canvas"
+        );
+        assert!(app.session.agent("sub5").is_none(), "and leave the model");
+        assert!(app.flow.node(early).is_some(), "sub1 predates the target");
+
+        // The three things the old rebuild had to save and restore explicitly.
+        let node = app.flow.node(early).unwrap();
+        assert_eq!(
+            (node.position.x, node.position.y),
+            (123.0, 456.0),
+            "a dragged position survived the seek"
+        );
+        assert_eq!(app.flow.viewport.zoom, viewport.zoom, "viewport survived");
+        assert_eq!(app.selected_agent_id().as_deref(), Some("sub1"));
+    }
+
+    #[test]
+    fn a_ladder_restore_matches_a_full_rebuild() {
+        // Enough items that several rungs are taken.
+        let count = SNAPSHOT_STRIDE * 3 + 17;
+        let t0: chrono::DateTime<chrono::Utc> = "2026-06-05T10:00:00.000Z".parse().unwrap();
+        let items = |n: usize| -> Vec<crate::tailer::ReplayItem> {
+            (0..n)
+                .map(|i| {
+                    crate::tailer::ReplayItem::at(
+                        Some(t0 + chrono::Duration::seconds(i as i64)),
+                        // Re-touch earlier agents as well as adding new ones, so
+                        // the fold is not purely insert-only.
+                        meta_update(&format!("sub{}", i % (n / 4).max(1))).facts,
+                    )
+                })
+                .collect()
+        };
+
+        let load = |app: &mut App| {
+            app.handle_ui_event(UiEvent::ReplayLoaded {
+                session_id: "s".into(),
+                items: items(count),
+                speed: 8.0,
+                info: Default::default(),
+            });
+            app.go_live();
+        };
+
+        let target = SNAPSHOT_STRIDE * 2 + 5;
+
+        // With the ladder: fold to the edge (taking rungs), then seek back.
+        let mut laddered = App::new("s".to_string(), Mode::Replay);
+        load(&mut laddered);
+        assert!(
+            laddered.snapshots.len() >= 3,
+            "expected several rungs, got {}",
+            laddered.snapshots.len()
+        );
+        laddered.seek_to_fraction(target as f64 / count as f64);
+        let restored_from = laddered.timeline.folded;
+
+        // Without: same App, same seek, but the ladder emptied first so
+        // `rebuild_to` has to fold from item zero.
+        let mut plain = App::new("s".to_string(), Mode::Replay);
+        load(&mut plain);
+        plain.snapshots.clear();
+        plain.seek_to_fraction(target as f64 / count as f64);
+
+        assert_eq!(
+            restored_from, plain.timeline.folded,
+            "both paths must land on the same item"
+        );
+        assert!(
+            laddered.session == plain.session,
+            "ladder restore diverged from a full rebuild"
+        );
+    }
+
+    /// Seed a live App with `n` dated items one second apart, folded to the
+    /// edge so the ladder has rungs.
+    fn app_with_rungs(n: usize, t0: chrono::DateTime<chrono::Utc>) -> App {
+        let mut app = App::new("s".to_string(), Mode::Live);
+        app.handle_ui_event(UiEvent::ReplayLoaded {
+            session_id: "s".into(),
+            items: (0..n)
+                .map(|i| {
+                    crate::tailer::ReplayItem::at(
+                        Some(t0 + chrono::Duration::seconds(i as i64)),
+                        meta_update(&format!("sub{i}")).facts,
+                    )
+                })
+                .collect(),
+            speed: 8.0,
+            info: Default::default(),
+        });
+        app.go_live();
+        assert!(!app.snapshots.is_empty(), "rungs were taken");
+        app
+    }
+
+    /// An undated item sorts to the HEAD, so one arriving shifts every index
+    /// after it: no rung describes its prefix any more, and all must go.
+    #[test]
+    fn an_undated_arrival_voids_the_whole_ladder() {
+        let t0: chrono::DateTime<chrono::Utc> = "2026-06-05T10:00:00.000Z".parse().unwrap();
+        let mut app = app_with_rungs(SNAPSHOT_STRIDE * 2, t0);
+
+        // A meta with no timestamp of its own — the `needs_dating` path.
+        app.handle_ui_event(UiEvent::Batch {
+            session_id: "s".into(),
+            statements: vec![meta_update("late")],
+        });
+        // Only a rung taken at the new edge remains; every rung describing the
+        // old prefix is gone.
+        assert!(
+            app.snapshots
+                .iter()
+                .all(|s| s.folded == app.timeline.folded),
+            "a rung describing the pre-sort prefix survived: {:?}",
+            app.snapshots.iter().map(|s| s.folded).collect::<Vec<_>>()
+        );
+    }
+
+    /// The case the ladder exists for: a live session whose sidecars land a
+    /// moment out of order. The re-sort touches only the tail, so the rungs
+    /// below it still describe their prefix exactly — voiding them wholesale
+    /// sent every backward seek back to folding from item zero.
+    #[test]
+    fn an_out_of_order_batch_keeps_the_rungs_below_it() {
+        let count = SNAPSHOT_STRIDE * 3;
+        let t0: chrono::DateTime<chrono::Utc> = "2026-06-05T10:00:00.000Z".parse().unwrap();
+        let mut app = app_with_rungs(count, t0);
+        let before = app.snapshots.len();
+        assert!(before >= 2, "expected several rungs, got {before}");
+
+        // A sidecar entry timestamped just before the edge: out of order, but
+        // it cannot disturb anything earlier than itself.
+        app.handle_ui_event(UiEvent::Batch {
+            session_id: "s".into(),
+            statements: vec![Record::Entry {
+                source: Source::Sub("late".into()),
+                entry: crate::provider::claude::wire::parse_line(&format!(
+                    r#"{{"type":"assistant","uuid":"u","parentUuid":null,"timestamp":"{}","message":{{"role":"assistant","content":[{{"type":"tool_use","id":"b1","name":"Bash","input":{{}}}}]}}}}"#,
+                    (t0 + chrono::Duration::seconds(count as i64 - 2)).to_rfc3339()
+                ))
+                .unwrap(),
+            }
+            .statement()
+            .unwrap()],
+        });
+
+        assert!(
+            app.snapshots.len() >= before - 1,
+            "the untouched prefix lost its rungs: {} -> {}",
+            before,
+            app.snapshots.len()
+        );
+        assert!(
+            app.snapshots
+                .iter()
+                .all(|s| s.generation == app.timeline.generation),
+            "a surviving rung kept a stale generation stamp"
+        );
+
+        // And a rung is only worth keeping if restoring it is still correct.
+        let target = SNAPSHOT_STRIDE + 5;
+        let total = app.timeline.items.len();
+        app.seek_to_fraction(target as f64 / total as f64);
+        let laddered = app.session.clone();
+        let landed = app.timeline.folded;
+
+        app.snapshots.clear();
+        app.seek_to_fraction(1.0);
+        app.snapshots.clear();
+        app.seek_to_fraction(target as f64 / total as f64);
+        assert_eq!(landed, app.timeline.folded, "both paths land on one item");
+        assert!(
+            laddered == app.session,
+            "a surviving rung diverged from a full rebuild"
+        );
+    }
+
     #[test]
     fn seek_forward_then_back_rebuilds_as_of_then() {
         use crate::tailer::ReplayItem;
         let t1: chrono::DateTime<chrono::Utc> = "2026-06-05T10:00:00.000Z".parse().unwrap();
         let t2: chrono::DateTime<chrono::Utc> = "2026-06-05T10:00:10.000Z".parse().unwrap();
         let items = vec![
-            ReplayItem::at(Some(t1), meta_update("sub1")),
-            ReplayItem::at(Some(t2), meta_update("sub2")),
+            ReplayItem::at(Some(t1), meta_update("sub1").facts),
+            ReplayItem::at(Some(t2), meta_update("sub2").facts),
         ];
 
         let mut app = App::new("s".into(), Mode::Replay);
@@ -1095,18 +1534,19 @@ mod tests {
 
     #[test]
     fn seek_prompt_steps_between_eras() {
-        use crate::tailer::{ReplayItem, Source};
+        use crate::tailer::ReplayItem;
         let ts = |s: &str| s.parse::<chrono::DateTime<chrono::Utc>>().unwrap();
         let prompt = |uuid: &str, t: &str, text: &str| {
             let line = format!(
                 r#"{{"type":"user","uuid":"{uuid}","parentUuid":null,"origin":{{"kind":"human"}},"timestamp":"{t}","message":{{"role":"user","content":"{text}"}}}}"#
             );
-            ReplayItem::at(
-                Some(ts(t)),
-                Update::Entry {
+            ReplayItem::new(
+                Record::Entry {
                     source: Source::Main,
-                    entry: crate::transcript::parse_line(&line).unwrap(),
-                },
+                    entry: crate::provider::claude::wire::parse_line(&line).unwrap(),
+                }
+                .statement()
+                .unwrap(),
             )
         };
         let items = vec![
@@ -1114,7 +1554,10 @@ mod tests {
             prompt("p2", "2026-06-05T11:00:00.000Z", "second"),
             prompt("p3", "2026-06-05T12:00:00.000Z", "third"),
             // Trailing activity after the last era.
-            ReplayItem::at(Some(ts("2026-06-05T13:00:00.000Z")), meta_update("sub1")),
+            ReplayItem::at(
+                Some(ts("2026-06-05T13:00:00.000Z")),
+                meta_update("sub1").facts,
+            ),
         ];
         let mut app = App::new("s".into(), Mode::Replay);
         app.handle_ui_event(UiEvent::ReplayLoaded {
@@ -1157,8 +1600,8 @@ mod tests {
         let t1: chrono::DateTime<chrono::Utc> = "2026-06-05T10:00:00.000Z".parse().unwrap();
         let t2: chrono::DateTime<chrono::Utc> = "2026-06-05T10:00:10.000Z".parse().unwrap();
         let items = vec![
-            ReplayItem::at(Some(t1), meta_update("sub1")),
-            ReplayItem::at(Some(t2), meta_update("sub2")),
+            ReplayItem::at(Some(t1), meta_update("sub1").facts),
+            ReplayItem::at(Some(t2), meta_update("sub2").facts),
         ];
         let mut app = App::new("s".into(), Mode::Replay);
         app.handle_ui_event(UiEvent::ReplayLoaded {
@@ -1190,8 +1633,8 @@ mod tests {
         app.handle_ui_event(UiEvent::ReplayLoaded {
             session_id: "s".into(),
             items: vec![
-                ReplayItem::at(Some(t1), meta_update("sub1")),
-                ReplayItem::at(Some(t2), meta_update("sub2")),
+                ReplayItem::at(Some(t1), meta_update("sub1").facts),
+                ReplayItem::at(Some(t2), meta_update("sub2").facts),
             ],
             speed: 8.0,
             info: Default::default(),
@@ -1209,7 +1652,7 @@ mod tests {
         // replay now reads Live — "live" is following + fresh, not a mode.
         app.handle_ui_event(UiEvent::Batch {
             session_id: "s".into(),
-            updates: vec![meta_update("sub3")],
+            statements: vec![meta_update("sub3")],
         });
         assert_eq!(app.transport(), Transport::Live);
         assert!(
@@ -1231,8 +1674,8 @@ mod tests {
         app.handle_ui_event(UiEvent::ReplayLoaded {
             session_id: "s".into(),
             items: vec![
-                ReplayItem::at(Some(t1), meta_update("sub1")),
-                ReplayItem::at(Some(t2), meta_update("sub2")),
+                ReplayItem::at(Some(t1), meta_update("sub1").facts),
+                ReplayItem::at(Some(t2), meta_update("sub2").facts),
             ],
             speed: 8.0,
             info: Default::default(),
@@ -1267,8 +1710,8 @@ mod tests {
         app.handle_ui_event(UiEvent::ReplayLoaded {
             session_id: "s".into(),
             items: vec![
-                ReplayItem::at(Some(t1), meta_update("sub1")),
-                ReplayItem::at(Some(t2), meta_update("sub2")),
+                ReplayItem::at(Some(t1), meta_update("sub1").facts),
+                ReplayItem::at(Some(t2), meta_update("sub2").facts),
             ],
             speed: 8.0,
             info: Default::default(),
@@ -1296,8 +1739,8 @@ mod tests {
         app.handle_ui_event(UiEvent::ReplayLoaded {
             session_id: "s".into(),
             items: vec![
-                ReplayItem::at(Some(t1), meta_update("sub1")),
-                ReplayItem::at(Some(t2), meta_update("sub2")),
+                ReplayItem::at(Some(t1), meta_update("sub1").facts),
+                ReplayItem::at(Some(t2), meta_update("sub2").facts),
             ],
             speed: 8.0,
             info: Default::default(),
@@ -1317,13 +1760,15 @@ mod tests {
     #[test]
     fn pausing_at_the_live_edge_buffers_appends_instead_of_snapping() {
         let e = |ts: &str| {
-            Update::Entry {
-            source: crate::tailer::Source::Main,
-            entry: crate::transcript::parse_line(&format!(
+            Record::Entry {
+            source: Source::Main,
+            entry: crate::provider::claude::wire::parse_line(&format!(
                 r#"{{"type":"user","uuid":"u","timestamp":"{ts}","message":{{"role":"user","content":"x"}}}}"#
             ))
             .unwrap(),
         }
+        .statement()
+        .unwrap()
         };
         let mut app = App::new("s".into(), Mode::Live);
         app.handle_ui_event(UiEvent::SessionReset {
@@ -1332,7 +1777,7 @@ mod tests {
         // Ride the live edge at t0.
         app.handle_ui_event(UiEvent::Batch {
             session_id: "s".into(),
-            updates: vec![e("2026-06-05T10:00:00.000Z")],
+            statements: vec![e("2026-06-05T10:00:00.000Z")],
         });
         assert!(app.timeline.follow_head, "live session follows the edge");
         let cursor_at_pause = app.timeline.cursor;
@@ -1352,7 +1797,7 @@ mod tests {
         // the whole point of live-pause. (Previously it snapped the playhead.)
         app.handle_ui_event(UiEvent::Batch {
             session_id: "s".into(),
-            updates: vec![e("2026-06-05T10:00:10.000Z")],
+            statements: vec![e("2026-06-05T10:00:10.000Z")],
         });
         assert_eq!(
             app.timeline.cursor, cursor_at_pause,
@@ -1387,18 +1832,20 @@ mod tests {
             session_id: "s".into(),
         });
         let e = |ts: &str| {
-            Update::Entry {
-            source: crate::tailer::Source::Main,
-            entry: crate::transcript::parse_line(&format!(
+            Record::Entry {
+            source: Source::Main,
+            entry: crate::provider::claude::wire::parse_line(&format!(
                 r#"{{"type":"user","uuid":"u","timestamp":"{ts}","message":{{"role":"user","content":"x"}}}}"#
             ))
             .unwrap(),
         }
+        .statement()
+        .unwrap()
         };
         // An out-of-order batch (file-grouped arrival / backfilled block).
         app.handle_ui_event(UiEvent::Batch {
             session_id: "s".into(),
-            updates: vec![
+            statements: vec![
                 e("2026-06-05T10:00:05.000Z"),
                 e("2026-06-05T10:00:01.000Z"),
                 e("2026-06-05T10:00:03.000Z"),

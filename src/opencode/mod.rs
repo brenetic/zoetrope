@@ -73,9 +73,11 @@ pub fn build_model(
     };
     let mut model = crate::state::session::SessionModel::new(session_id.to_string());
     for item in &items {
-        model.apply_update(&item.update);
+        for fact in &item.facts {
+            model.apply_fact(fact);
+        }
     }
-    model.recompute_workflow_status();
+    model.recompute_group_status();
     model.recompute_liveness(Some(chrono::Utc::now()));
     Ok(Some(model))
 }
@@ -169,7 +171,9 @@ mod tests {
         // Fold the whole stream into a model.
         let mut model = crate::state::session::SessionModel::new("ses_root".into());
         for item in &items {
-            model.apply_update(&item.update);
+            for fact in &item.facts {
+                model.apply_fact(fact);
+            }
         }
         model.recompute_liveness(Some(chrono::Utc::now()));
 

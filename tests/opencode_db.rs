@@ -77,8 +77,7 @@ fn tool_calls_spread_across_real_time() {
 
     let main = model.agent(MAIN_ID).expect("main agent");
     let mut stamps: Vec<i64> = main
-        .tool_calls
-        .iter()
+        .tool_calls()
         .filter_map(|t| t.ts)
         .map(|t| t.timestamp_millis())
         .collect();
@@ -272,7 +271,7 @@ async fn feeder_live_follow_emits_batch_on_new_activity() {
             _ => panic!("feeder did not hand off the initial tree"),
         }
     }
-    let tools_before = app.session.agent(MAIN_ID).unwrap().tool_calls.len();
+    let tools_before = app.session.agent(MAIN_ID).unwrap().tool_calls().len();
 
     // Insert a NEW tool part on the root's newest message, dated in the future so
     // it is unambiguously past the sent-mark and advances the watermark.
@@ -306,7 +305,7 @@ async fn feeder_live_follow_emits_batch_on_new_activity() {
         match tokio::time::timeout(std::time::Duration::from_secs(2), ui_rx.recv()).await {
             Ok(Some(ev)) => {
                 app.handle_ui_event(ev);
-                if app.session.agent(MAIN_ID).map(|a| a.tool_calls.len()) > Some(tools_before) {
+                if app.session.agent(MAIN_ID).map(|a| a.tool_calls().len()) > Some(tools_before) {
                     grew = true;
                     break;
                 }
