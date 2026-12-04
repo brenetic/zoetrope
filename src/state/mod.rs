@@ -1227,8 +1227,7 @@ mod tests {
 
         // A user viewport gesture hands over the camera AND stops the glide, so
         // the app never fights the user's pan.
-        crate::handler::process_flow_events(
-            &mut app,
+        app.process_flow_events(
             vec![rataflow::FlowEvent::ViewportChanged {
                 x: 1.0,
                 y: 2.0,

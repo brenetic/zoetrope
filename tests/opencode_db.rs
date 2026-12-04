@@ -1,11 +1,8 @@
 //! Integration test: read a real opencode session tree from a checked-in
 //! SQLite fixture and assert it folds into the expected flow graph.
 //!
-//! The fixture (`tests/fixtures/opencode/sample.db`) is a trimmed export of a
-//! real opencode session: one root (`plan` agent) that spawned two `explore`
-//! subagents via `task` parts - one that completed, one that errored. Tool
-//! outputs were stripped to keep it small; the graph-bearing structure
-//! (statuses, callIDs, `metadata.sessionId` links) is intact.
+//! The V2 fixture is derived from a trimmed session capture. It has one root
+//! and two subagents, one completed and one failed.
 
 #![cfg(feature = "native")]
 
@@ -15,7 +12,7 @@ use zoetrope::opencode::{self, db::OpencodeDb};
 use zoetrope::state::session::{AgentKind, AgentStatus, MAIN_ID};
 
 fn fixture_db() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/opencode/sample.db")
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/opencode/sample-v2.sqlite")
 }
 
 const ROOT: &str = "ses_fea6d69cbffe3x3zsCADBhwVM8";
@@ -115,9 +112,9 @@ fn watermark_reflects_message_and_part_activity() {
     .expect("open raw");
     let max_part: i64 = conn
         .query_row(
-            "select coalesce(max(max(time_created), max(time_updated)), 0) from part \
+            "select coalesce(max(max(time_created), max(time_updated)), 0) from session_part \
              where session_id = ?1 or session_id in \
-                 (select id from session where parent_id = ?1)",
+                 (select id from session_v2 where parent_id = ?1)",
             [ROOT],
             |r| r.get(0),
         )
@@ -154,6 +151,40 @@ fn latest_session_lookup_finds_the_root() {
         Some(ROOT),
         "the only root session in the fixture is the latest"
     );
+}
+
+#[test]
+fn reads_assistant_content_stored_in_the_message() {
+    let tmp = std::env::temp_dir().join(format!("zoetrope-oc-content-{}.db", std::process::id()));
+    std::fs::copy(fixture_db(), &tmp).unwrap();
+    let conn = rusqlite::Connection::open(&tmp).unwrap();
+    let message: String = conn
+        .query_row(
+            "select m.id from session_message m join session_part p on p.message_id=m.id \
+             where m.session_id=?1 and m.type='assistant' and p.type='tool' limit 1",
+            [ROOT],
+            |r| r.get(0),
+        )
+        .unwrap();
+    conn.execute(
+        "update session_message set data=json_set(data,'$.content', \
+         json((select json_group_array(json(data)) from session_part where message_id=?1))) where id=?1",
+        [&message],
+    )
+    .unwrap();
+    conn.execute("delete from session_part where message_id=?1", [&message])
+        .unwrap();
+    drop(conn);
+    let expected = opencode::build_model(&OpencodeDb::open(&fixture_db()).unwrap(), ROOT)
+        .unwrap()
+        .unwrap()
+        .tool_count();
+    let actual = opencode::build_model(&OpencodeDb::open(&tmp).unwrap(), ROOT)
+        .unwrap()
+        .unwrap()
+        .tool_count();
+    std::fs::remove_file(tmp).unwrap();
+    assert_eq!(actual, expected);
 }
 
 /// End-to-end: drive the real feeder task the way the no-id live path does
@@ -279,7 +310,7 @@ async fn feeder_live_follow_emits_batch_on_new_activity() {
         let conn = rusqlite::Connection::open(&tmp).expect("open rw");
         let (msg_id, base_ts): (String, i64) = conn
             .query_row(
-                "select id, time_created from message where session_id = ?1 \
+                "select id, time_created from session_message where session_id = ?1 \
                  order by time_created desc limit 1",
                 [ROOT],
                 |r| Ok((r.get(0)?, r.get(1)?)),
@@ -287,12 +318,12 @@ async fn feeder_live_follow_emits_batch_on_new_activity() {
             .expect("newest message");
         let ts = base_ts + 60_000;
         let data = format!(
-            r#"{{"type":"tool","tool":"bash","callID":"live_new_call","state":{{"status":"completed","time":{{"start":{ts},"end":{ts}}}}}}}"#
+            r#"{{"type":"tool","name":"shell","id":"live_new_call","state":{{"status":"completed"}},"time":{{"ran":{ts},"completed":{ts}}}}}"#
         );
         conn.execute(
-            "insert into part (id, message_id, session_id, time_created, time_updated, data) \
-             values (?1, ?2, ?3, ?4, ?4, ?5)",
-            rusqlite::params!["prt_live_new", msg_id, ROOT, ts, data],
+            "insert into session_part (message_id, session_id, ordinal, type, time_created, time_updated, data) \
+             values (?1, ?2, 999, 'tool', ?3, ?3, ?4)",
+            rusqlite::params![msg_id, ROOT, ts, data],
         )
         .expect("insert new part");
     }
@@ -319,4 +350,77 @@ async fn feeder_live_follow_emits_batch_on_new_activity() {
         grew,
         "a new tool part must arrive as a Batch and grow the model (was {tools_before})"
     );
+}
+
+#[tokio::test]
+async fn live_follow_delivers_a_late_tool_completion() {
+    use tokio::sync::mpsc;
+    use zoetrope::fact::FactKind;
+    use zoetrope::tailer::{self, OpencodeTarget, UiEvent};
+
+    let tmp = std::env::temp_dir().join(format!("zoetrope-oc-late-{}.db", std::process::id()));
+    std::fs::copy(fixture_db(), &tmp).unwrap();
+    let conn = rusqlite::Connection::open(&tmp).unwrap();
+    let (message, ts): (String, i64) = conn
+        .query_row(
+            "select id, time_created from session_message where session_id = ?1 and type = 'assistant' order by seq limit 1",
+            [ROOT],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    let running = format!(
+        r#"{{"type":"tool","id":"late_call","name":"shell","state":{{"status":"running"}},"time":{{"created":{ts},"ran":{ts}}}}}"#
+    );
+    conn.execute(
+        "insert into session_part (message_id,session_id,ordinal,type,time_created,time_updated,data) values (?1,?2,999,'tool',?3,?3,?4)",
+        rusqlite::params![message, ROOT, ts, running],
+    )
+    .unwrap();
+
+    let (_req_tx, req_rx) = mpsc::channel(8);
+    let (ui_tx, mut ui_rx) = mpsc::channel(64);
+    let target = OpencodeTarget {
+        db_path: tmp.clone(),
+        session_id: Some(ROOT.into()),
+        dir: None,
+        follow: true,
+        speed: 8.0,
+    };
+    let task = tokio::spawn(async move { tailer::run_opencode_task(req_rx, ui_tx, target).await });
+    loop {
+        let event = tokio::time::timeout(std::time::Duration::from_secs(5), ui_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        if matches!(event, UiEvent::ReplayLoaded { .. }) {
+            break;
+        }
+    }
+
+    let completed = format!(
+        r#"{{"type":"tool","id":"late_call","name":"shell","state":{{"status":"completed"}},"time":{{"created":{ts},"ran":{ts},"completed":{ts}}}}}"#
+    );
+    conn.execute(
+        "update session_part set data=?1,time_updated=(select max(time_updated)+60000 from session_part) where message_id=?2 and ordinal=999",
+        rusqlite::params![completed, message],
+    )
+    .unwrap();
+    let found = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while let Some(event) = ui_rx.recv().await {
+            if let UiEvent::Batch { statements, .. } = event
+                && statements.iter().flat_map(|s| &s.facts).any(
+                    |f| matches!(&f.kind, FactKind::ToolEnd { call, .. } if call == "late_call"),
+                )
+            {
+                return true;
+            }
+        }
+        false
+    })
+    .await
+    .unwrap();
+    task.abort();
+    drop(conn);
+    std::fs::remove_file(tmp).unwrap();
+    assert!(found, "late completion must reach the live model");
 }

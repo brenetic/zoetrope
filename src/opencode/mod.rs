@@ -27,10 +27,8 @@ use translate::RenderedSession;
 /// Turn a rendered opencode session into the replay stream + info the App
 /// expects from `UiEvent::ReplayLoaded`.
 ///
-/// Each child session becomes a `DemoSubagent` (its own transcript + meta),
-/// joined to the parent's spawning `Agent` call by `callID`. This is the exact
-/// shape [`replay_from_session`] consumes, so an opencode session and a Claude
-/// session produce the same graph through the same code.
+/// Each child session has its own transcript and metadata, joined to the
+/// parent's spawning `Agent` call by its call ID.
 pub fn replay_from_rendered(rendered: &RenderedSession) -> (Vec<ReplayItem>, SessionInfo) {
     let mut items = Vec::new();
     let mut info = SessionInfo::default();

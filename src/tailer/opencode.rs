@@ -4,10 +4,7 @@
 //! DB. So this feeder is a **poll-by-watermark** loop: bulk-load the session
 //! tree and hand it to the App as one [`UiEvent::ReplayLoaded`], then poll the
 //! tree's activity watermark (max message/part time). When it advances, reload
-//! the tree and emit the items newer than what was already sent as a
-//! [`UiEvent::Batch`] - the App's real live path, which stamps freshness
-//! (transport reads `Live`), folds incrementally, and animates new tool-call
-//! chips instead of re-pinning to the end.
+//! the tree and emit new or changed items as a [`UiEvent::Batch`].
 //!
 //! The model is a pure function of the fact set (see `ARCHITECTURE.md §1.1`) and
 //! every update is idempotent, so re-emitting an item whose DB row was updated
@@ -18,6 +15,7 @@
 //! appears while watching - after a short idle, so an active session is never
 //! abandoned mid-work. An explicit id is pinned and never switched.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -112,16 +110,13 @@ pub(crate) async fn run_opencode(
             return Flow::Exit;
         }
 
-        // Bulk load + hand off. Track the timestamp of the newest item already
-        // handed to the App; on live polls we reload the tree and send ONLY the
-        // items past this mark as a `Batch` (not a full `ReplayLoaded` reload) -
-        // the App's real live path: it stamps freshness (transport reads
-        // `Live`), folds incrementally, and animates new tool-call chips instead
-        // of re-pinning to the end.
+        // Read the watermark before loading so an update during the load is
+        // picked up on the next poll.
+        let mut watermark = db.tree_watermark(&session_id).unwrap_or(0);
         let loaded = load_tree_sync(&db, &session_id);
-        let mut sent_through = match &loaded {
-            Loaded::Replay(items, _) => max_ts(items),
-            _ => None,
+        let mut seen = match &loaded {
+            Loaded::Replay(items, _) => item_counts(items),
+            _ => HashMap::new(),
         };
         if send_loaded(loaded, &session_id, target.speed, ui_tx)
             .await
@@ -138,7 +133,6 @@ pub(crate) async fn run_opencode(
         // Live-follow: poll the DB watermark; on advance, reload and emit the new
         // items as a batch. In `auto` mode, also periodically re-resolve the
         // latest session and switch when a newer one appears (after a short idle).
-        let mut watermark = db.tree_watermark(&session_id).unwrap_or(0);
         let mut idle_ticks: u32 = 0;
         let mut ticks: u32 = 0;
         let mut tick = tokio::time::interval(POLL_INTERVAL);
@@ -160,43 +154,43 @@ pub(crate) async fn run_opencode(
                 watermark = current;
                 idle_ticks = 0;
 
-                // Reload the tree and slice off the items newer than what we've
-                // sent. The model is idempotent, so re-sending an item whose row
-                // was updated in place (a tool `running` → `completed`) re-folds
-                // cleanly; we bound the batch by timestamp so we don't resend the
-                // whole history each tick.
+                // A completion can be older than another event already sent.
+                // Compare items rather than filtering by their event time.
                 let statements: Vec<Statement> = match load_tree_sync(&db, &session_id) {
-                    Loaded::Replay(items, _) => items
-                        .into_iter()
-                        .filter(|it| match (it.ts(), sent_through) {
-                            (Some(ts), Some(c)) => ts >= c,
-                            (Some(_), None) => true,
-                            _ => false,
-                        })
-                        .map(|it| Statement {
-                            at: it.ts(),
-                            facts: it.facts,
-                        })
-                        .collect(),
+                    Loaded::Replay(items, _) => {
+                        let mut remaining = seen;
+                        seen = item_counts(&items);
+                        items
+                            .into_iter()
+                            .filter(|item| {
+                                let key = format!("{item:?}");
+                                match remaining.get_mut(&key) {
+                                    Some(count) if *count > 0 => {
+                                        *count -= 1;
+                                        false
+                                    }
+                                    _ => true,
+                                }
+                            })
+                            .map(|it| Statement {
+                                at: it.ts(),
+                                facts: it.facts,
+                            })
+                            .collect()
+                    }
                     _ => Vec::new(),
                 };
 
-                if !statements.is_empty() {
-                    sent_through = statements
-                        .iter()
-                        .filter_map(|s| s.at)
-                        .max()
-                        .or(sent_through);
-                    if ui_tx
+                if !statements.is_empty()
+                    && ui_tx
                         .send(UiEvent::Batch {
                             session_id: session_id.clone(),
                             statements,
                         })
                         .await
                         .is_err()
-                    {
-                        return Flow::Exit;
-                    }
+                {
+                    return Flow::Exit;
                 }
             } else {
                 idle_ticks = idle_ticks.saturating_add(1);
@@ -220,9 +214,12 @@ pub(crate) async fn run_opencode(
     }
 }
 
-/// The newest resolved timestamp across a set of replay items.
-fn max_ts(items: &[super::ReplayItem]) -> Option<chrono::DateTime<chrono::Utc>> {
-    items.iter().filter_map(|i| i.ts()).max()
+fn item_counts(items: &[super::ReplayItem]) -> HashMap<String, usize> {
+    let mut counts = HashMap::new();
+    for item in items {
+        *counts.entry(format!("{item:?}")).or_default() += 1;
+    }
+    counts
 }
 
 /// The outcome of a synchronous DB load, ready to send without holding the

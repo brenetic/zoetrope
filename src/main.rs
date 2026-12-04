@@ -679,6 +679,26 @@ mod tests {
     }
 
     #[test]
+    fn opencode_options_survive_the_upstream_cli() {
+        assert!(matches!(
+            cli(&["--opencode"]).unwrap(),
+            Cli::View {
+                target: None,
+                opencode: true,
+                ..
+            }
+        ));
+        assert!(matches!(
+            cli(&["inspect", "--opencode", "ses_example"]).unwrap(),
+            Cli::Inspect { target, opencode: true, .. } if target == "ses_example"
+        ));
+        assert!(matches!(
+            cli(&["inspect", "--opencode"]).unwrap(),
+            Cli::Inspect { target, opencode: true, .. } if target.is_empty()
+        ));
+    }
+
+    #[test]
     fn a_missing_path_is_a_typo_and_a_bare_word_is_an_id() {
         assert!(resolve_target("./nope.jsonl".into()).is_err());
         assert!(resolve_target("nope.jsonl".into()).is_err());

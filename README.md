@@ -5,7 +5,7 @@
 <h1 align="center">zoetrope</h1>
 
 <p align="center">
-  <em>Watch a Claude Code or Codex session as a live flow graph, in your terminal or your browser.</em>
+  <em>Watch a Claude Code, Codex or OpenCode session as a live flow graph.</em>
 </p>
 
 <p align="center">
@@ -40,6 +40,7 @@ Built on [ratatui](https://ratatui.rs) and [rataflow](https://github.com/furkank
 | --- | --- | --- | --- | --- |
 | [Claude Code](https://claude.com/claude-code) | `~/.claude/projects/` | ✓ | ✓ | ✓ sessions and subagents |
 | [Codex](https://openai.com/codex/) CLI and desktop app | `~/.codex/sessions/` | ✓ | ✓ | ✓ sessions and subagents |
+| [OpenCode](https://opencode.ai/) V2 | `~/.local/share/opencode/opencode.db` | ✓ | ✓ | No |
 
 zoetrope reads a session from any of its files and tells the formats apart by
 content, so `zoe <file>` works for either, and `zoe <id>` finds a session by id
@@ -110,8 +111,21 @@ zoe <id>                     # replay a session by id, or a unique prefix of one
 zoe <file.jsonl> --follow    # open a recording at its live edge
 zoe <file.jsonl> --speed N   # playback speed (default 8.0)
 zoe --provider codex ...     # force the format instead of detecting it from the file
-zoe inspect <file|id>        # print the session tree and exit (no TUI)
+    zoe inspect <file|id>        # print the session tree and exit (no TUI)
 ```
+
+This fork also reads OpenCode V2 sessions from its local SQLite database in read-only mode:
+
+```bash
+zoe --opencode                 # choose a session or follow the latest
+zoe --opencode <session-id>    # replay a session
+zoe --opencode <session-id> --follow
+zoe inspect --opencode <session-id>
+zoe --opencode <path/to/opencode.db>
+```
+
+Build this fork from source to use OpenCode support. The upstream release packages
+do not include it. OpenCode sessions are available in the terminal only.
 
 Give it a file and it reads the whole transcript, then keeps watching for new lines.
 Give it a directory, or no argument at all, and it finds the newest session in that

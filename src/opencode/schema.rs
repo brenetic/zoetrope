@@ -1,12 +1,7 @@
 //! Serde models for the JSON payloads opencode stores in its SQLite DB.
 //!
-//! opencode keeps the row *envelope* (ids, timestamps, session link) in real
-//! SQL columns and the payload in a JSON `data` blob typed (upstream)
-//! `V1MessageData` / `V1PartData`. These structs decode just the fields the
-//! graph needs; everything else is ignored. Every field is optional and unknown
-//! variants fall through, mirroring the defensive posture the Claude transcript
-//! parser already takes - opencode's payload shape is internal and mid-refactor
-//! (a v1→v2 model is landing), so a missing or new field must never be fatal.
+//! These types hold the fields needed by the graph after decoding V2 messages
+//! and parts. Unknown fields are ignored.
 
 use serde::Deserialize;
 
@@ -115,7 +110,7 @@ pub struct ToolTime {
 /// `session.parent_id`).
 #[derive(Debug, Clone, Deserialize, Default)]
 pub struct ToolMetadata {
-    #[serde(rename = "sessionId", default)]
+    #[serde(rename = "sessionID", alias = "sessionId", default)]
     pub session_id: Option<String>,
 }
 
@@ -124,28 +119,71 @@ pub struct ToolMetadata {
 pub struct TaskInput {
     #[serde(default)]
     pub description: Option<String>,
-    #[serde(default)]
+    #[serde(default, alias = "agent")]
     pub subagent_type: Option<String>,
 }
 
-impl MessageData {
-    /// Parse a message `data` blob defensively - a decode failure yields an
-    /// empty record rather than dropping the row, so an unknown payload shape
-    /// still contributes its envelope (id/time) to the timeline.
-    pub fn parse(raw: &str) -> Self {
-        serde_json::from_str(raw).unwrap_or_default()
-    }
-}
-
 impl PartData {
-    /// Parse a part `data` blob defensively (see [`MessageData::parse`]).
-    pub fn parse(raw: &str) -> Self {
-        serde_json::from_str(raw).unwrap_or_default()
-    }
-
     /// The typed `task` input, if this is a `task` tool part.
     pub fn task_input(&self) -> Option<TaskInput> {
         let state = self.state.as_ref()?;
         serde_json::from_value(state.input.clone()).ok()
+    }
+
+    /// Decode a V2 content part, whose tool envelope and timing sit outside
+    /// the tool state.
+    pub fn from_v2(value: &serde_json::Value) -> Self {
+        let mut part: Self = serde_json::from_value(value.clone()).unwrap_or_default();
+        if part.kind.as_deref() == Some("tool") {
+            part.tool = value
+                .get("name")
+                .and_then(|v| v.as_str())
+                .map(str::to_owned);
+            part.call_id = value.get("id").and_then(|v| v.as_str()).map(str::to_owned);
+            if let Some(state) = &mut part.state {
+                if part.tool.as_deref() == Some("subagent")
+                    && value["state"]["metadata"]["status"].as_str() == Some("running")
+                {
+                    state.status = Some("running".into());
+                }
+                let time = &value["time"];
+                state.time = Some(ToolTime {
+                    start: time["ran"].as_i64().or_else(|| time["created"].as_i64()),
+                    end: time["completed"].as_i64(),
+                });
+            }
+        }
+        part
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::PartData;
+
+    #[test]
+    fn background_subagent_acknowledgement_is_not_completion() {
+        let part = PartData::from_v2(&serde_json::json!({
+            "type": "tool",
+            "name": "subagent",
+            "id": "call",
+            "state": {
+                "status": "completed",
+                "metadata": { "status": "running", "sessionID": "ses_child" },
+                "input": { "agent": "reviewer" }
+            },
+            "time": { "created": 10, "ran": 11, "completed": 12 }
+        }));
+        let state = part.state.as_ref().unwrap();
+        assert_eq!(state.status.as_deref(), Some("running"));
+        assert_eq!(
+            state.metadata.as_ref().unwrap().session_id.as_deref(),
+            Some("ses_child")
+        );
+        assert_eq!(
+            part.task_input().unwrap().subagent_type.as_deref(),
+            Some("reviewer")
+        );
+        assert_eq!(state.time.as_ref().unwrap().start, Some(11));
     }
 }

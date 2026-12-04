@@ -3,10 +3,7 @@
 //!
 //! Rather than teach the [`SessionModel`](crate::state::session::SessionModel)
 //! an opencode dialect, we render opencode rows into the exact JSON shapes the
-//! Claude transcript parser ([`crate::transcript::parse_line`]) consumes, then
-//! hand them to [`replay_from_session`](crate::tailer::replay_from_session). The
-//! whole proven pipeline (parse → fold → derive) is reused unchanged, and we
-//! depend only on the *public* JSONL contract, not on any internal struct.
+//! Claude provider consumes, then hand them to the replay assembler.
 //!
 //! ## The mapping
 //!
@@ -54,8 +51,7 @@ pub struct RenderedChild {
 }
 
 /// The full rendered session tree: the root's main transcript and one entry per
-/// child, in the shape [`replay_from_session`](crate::tailer::replay_from_session)
-/// wants (feed each child as a `DemoSubagent`).
+/// child, ready for the replay assembler.
 pub struct RenderedSession {
     pub session_id: String,
     pub main: String,
@@ -281,7 +277,7 @@ fn render_tool_part(
     let end_ms = time.and_then(|t| t.end);
     let uuid = format!("{msg_id}_p{part_idx}");
 
-    if tool == "task" {
+    if tool == "task" || tool == "subagent" {
         let ti = part.task_input().unwrap_or_default();
         let child = state
             .and_then(|s| s.metadata.as_ref())
