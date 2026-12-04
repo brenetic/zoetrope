@@ -148,7 +148,7 @@ pub(crate) async fn run_opencode(
                 _ = tick.tick() => {}
                 req = req_rx.recv() => {
                     return match req {
-                        Some(TailRequest::Watch(p)) => Flow::Switch(p),
+                        Some(TailRequest::Watch(p)) => Flow::Switch { target: p, follow: None },
                         None => Flow::Exit,
                     };
                 }
@@ -292,7 +292,10 @@ fn resolve_latest(db: &OpencodeDb, dir: Option<&Path>) -> Option<String> {
 /// Block until a `Watch` request (switch) or channel close (exit).
 async fn wait_for_switch(req_rx: &mut mpsc::Receiver<TailRequest>) -> Flow {
     match req_rx.recv().await {
-        Some(TailRequest::Watch(p)) => Flow::Switch(p),
+        Some(TailRequest::Watch(p)) => Flow::Switch {
+            target: p,
+            follow: None,
+        },
         None => Flow::Exit,
     }
 }

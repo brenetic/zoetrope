@@ -4,9 +4,10 @@
 #   ./assets/build.sh tapes    regenerate the recordings (GIF + MP4 together)
 #   ./assets/build.sh og       rebuild the social card
 #   ./assets/build.sh social   rebuild the GitHub repo social preview
+#   ./assets/build.sh favicon  rerasterise the favicons from assets/icon.svg
 #   ./assets/build.sh sync     copy everything into web/public
 #   ./assets/build.sh check    verify the lot without changing anything
-#   ./assets/build.sh all      tapes + og + social + sync
+#   ./assets/build.sh all      tapes + og + social + favicon + sync
 #
 # ADDING A RECORDING: add one "tape:output" line to DEMOS below and drop the
 # matching assets/<tape>.tape beside it. Encoding, syncing and the orphan and
@@ -34,7 +35,24 @@ DEMOS=(
   "demo:zoetrope-demo"
   "follow:zoetrope-follow"
   "tour:zoetrope-tour"
+  "codex:zoetrope-codex"
 )
+# Recordings VHS cannot make. A Herdr pane runs the plugin inside a live
+# multiplexer with a real agent working in the next pane, which no tape can
+# script, so this one is captured by hand and only ever replaced by hand. It is
+# exempt from the orphan and MP4 checks below; the README links it directly.
+HAND=(
+  "zoetrope-herdr"
+)
+
+# Rasterised from assets/icon.svg by web/scripts/favicon.mjs, because Google
+# Search cannot read the SVG the browsers are served.
+FAVICONS=(
+  "favicon.ico"
+  "favicon-96.png"
+  "apple-touch-icon.png"
+)
+
 WEB_PUBLIC=web/public
 
 die() { echo "$*" >&2; exit 1; }
@@ -58,13 +76,30 @@ cmd_og() {
   node web/scripts/og.mjs
 }
 
+# The rasters Google Search needs. It does not support SVG (BMP, GIF, ICO, PNG,
+# JPEG, PPM, TIFF is the whole list), so the site's SVG-only favicon left search
+# results with the default globe. See the header of web/scripts/favicon.mjs.
+cmd_favicon() {
+  node web/scripts/favicon.mjs
+}
+
 cmd_social() {
   node web/scripts/social-preview.mjs
   echo "  upload it by hand: repo Settings -> Social preview (GitHub has no API for it)"
 }
 
 cmd_sync() {
-  cp assets/*.gif assets/*.mp4 "$WEB_PUBLIC/" 2>/dev/null || true
+  # The recordings the SITE uses, not every recording in assets/. assets/ is the
+  # whole repo's store and the README pulls from it over raw.githubusercontent,
+  # so a glob here put things into the deploy that no page ever loads — the
+  # HAND-captured herdr GIF went in at 1.1 MB and was fetched by nobody.
+  # Everything in DEMOS is on the landing page as an <video> with a GIF
+  # fallback; anything outside it has to earn its way in by name.
+  for name in $(outputs); do
+    for ext in gif mp4; do
+      [[ -f assets/$name.$ext ]] && cp "assets/$name.$ext" "$WEB_PUBLIC/"
+    done
+  done
   [[ -f assets/og.png ]] && cp assets/og.png "$WEB_PUBLIC/"
   # The favicon is the mark, so it is a copy of assets/icon.svg rather than its
   # own drawing. Synced here for the same reason og.png is: the site serves from
@@ -74,7 +109,11 @@ cmd_sync() {
   # imports it from: Astro will not import an asset from outside web/.
   [[ -f assets/icon.svg ]] && cp assets/icon.svg "$WEB_PUBLIC/favicon.svg" \
     && cp assets/icon.svg web/src/assets/icon.svg
-  echo "  gifs + mp4s + og.png + favicon.svg + src/assets/icon.svg -> web/"
+  # ...and the rasters drawn from it, for the crawlers and for iOS.
+  for f in "${FAVICONS[@]}"; do
+    [[ -f assets/$f ]] && cp "assets/$f" "$WEB_PUBLIC/$f"
+  done
+  echo "  gifs + mp4s + og.png + favicon.svg + ${FAVICONS[*]} + src/assets/icon.svg -> web/"
 }
 
 cmd_check() {
@@ -110,11 +149,24 @@ cmd_check() {
     fi
   done
 
+  # ...and the mirror of that rule, which is what a glob in sync used to break:
+  # media sitting in the deploy that no page loads. web/public is the site's
+  # payload, so anything here that DEMOS did not put here is weight the visitor
+  # downloads nothing for.
+  for f in "$WEB_PUBLIC"/*.gif "$WEB_PUBLIC"/*.mp4; do
+    [[ -e $f ]] || continue
+    local n; n=$(basename "$f"); n=${n%.*}
+    outputs | grep -qx "$n" ||
+      { echo "  UNUSED  $f is in the deploy but not in DEMOS"; bad=1; }
+  done
+
   # Anything in assets/ that no tape produces.
   for f in assets/*.gif assets/*.mp4; do
     [[ -e $f ]] || continue
     local n; n=$(basename "$f"); n=${n%.*}
-    outputs | grep -qx "$n" || { echo "  ORPHAN  $f is not in DEMOS"; bad=1; }
+    outputs | grep -qx "$n" && continue
+    printf '%s\n' "${HAND[@]}" | grep -qx "$n" ||
+      { echo "  ORPHAN  $f is not in DEMOS or HAND"; bad=1; }
   done
 
   [[ -f assets/og-shot.png ]] || { echo "  MISSING assets/og-shot.png (run: build.sh og)"; bad=1; }
@@ -124,6 +176,16 @@ cmd_check() {
     echo "  UNSYNCED $WEB_PUBLIC/favicon.svg (run: build.sh sync)"; bad=1; }
   [[ -f web/src/assets/icon.svg ]] && cmp -s assets/icon.svg web/src/assets/icon.svg || {
     echo "  UNSYNCED web/src/assets/icon.svg (run: build.sh sync)"; bad=1; }
+  # Same two rules the og card gets: present and synced, and not older than the
+  # drawing they were rasterised from.
+  for f in "${FAVICONS[@]}"; do
+    [[ -f assets/$f ]] || { echo "  MISSING assets/$f (run: build.sh favicon)"; bad=1; continue; }
+    cmp -s "assets/$f" "$WEB_PUBLIC/$f" || {
+      echo "  UNSYNCED $WEB_PUBLIC/$f (run: build.sh sync)"; bad=1; }
+    if [[ assets/icon.svg -nt assets/$f ]]; then
+      echo "  STALE   assets/$f is older than assets/icon.svg (run: build.sh favicon)"; bad=1
+    fi
+  done
   [[ -f assets/social-preview.png ]] || { echo "  MISSING assets/social-preview.png (run: build.sh social)"; bad=1; }
   # The card is drawn FROM the mark, so a mark edited afterwards means the card
   # on GitHub is of an older drawing. Same staleness rule as the MP4s.
@@ -138,8 +200,9 @@ case "${1:-}" in
   tapes) cmd_tapes ;;
   og)     cmd_og ;;
   social) cmd_social ;;
+  favicon) cmd_favicon ;;
   sync)  cmd_sync ;;
   check) cmd_check ;;
-  all)   cmd_tapes; cmd_og; cmd_social; cmd_sync ;;
-  *)     sed -n '2,9p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
+  all)   cmd_tapes; cmd_og; cmd_social; cmd_favicon; cmd_sync ;;
+  *)     sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
 esac

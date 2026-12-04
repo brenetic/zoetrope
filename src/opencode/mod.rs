@@ -18,8 +18,9 @@ pub mod db;
 #[cfg(feature = "native")]
 pub mod picker;
 
+use crate::provider::claude::{self, Source};
 use crate::state::SessionInfo;
-use crate::tailer::{DemoSubagent, ReplayItem, replay_from_session};
+use crate::tailer::{ReplayItem, sort_replay_items};
 
 use translate::RenderedSession;
 
@@ -31,18 +32,40 @@ use translate::RenderedSession;
 /// shape [`replay_from_session`] consumes, so an opencode session and a Claude
 /// session produce the same graph through the same code.
 pub fn replay_from_rendered(rendered: &RenderedSession) -> (Vec<ReplayItem>, SessionInfo) {
-    let subs: Vec<DemoSubagent> = rendered
-        .children
-        .iter()
-        .map(|c| DemoSubagent {
-            agent_id: &c.session_id,
-            meta: &c.meta_json,
-            transcript: &c.transcript,
-            workflow: None,
-            journal: false,
-        })
-        .collect();
-    replay_from_session(&rendered.main, &subs)
+    let mut items = Vec::new();
+    let mut info = SessionInfo::default();
+    let mut push = |text: &str, source: Source| {
+        let mut stream = claude::Stream::new(source);
+        for statement in text.lines().filter_map(|line| stream.push(line)) {
+            let mut item = ReplayItem::new(statement);
+            if item.take_session_meta(&mut info) {
+                items.push(item);
+            }
+        }
+    };
+    push(&rendered.main, Source::Main);
+    for child in &rendered.children {
+        if let Ok(meta) = serde_json::from_str::<claude::wire::SubagentMeta>(&child.meta_json) {
+            items.push(ReplayItem::new(claude::Stream::meta(
+                &child.session_id,
+                None,
+                &meta,
+            )));
+        }
+        let mut stream = claude::Stream::new(Source::Sub(child.session_id.clone()));
+        for statement in child
+            .transcript
+            .lines()
+            .filter_map(|line| stream.push(line))
+        {
+            let mut item = ReplayItem::new(statement);
+            if item.take_session_meta(&mut info) {
+                items.push(item);
+            }
+        }
+    }
+    sort_replay_items(&mut items);
+    (items, info)
 }
 
 /// Load an opencode session tree from a DB and render it into the replay stream
