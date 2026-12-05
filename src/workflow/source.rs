@@ -471,50 +471,21 @@ fn load_terminals(
     let mut merged: BTreeMap<String, TerminalObs> = BTreeMap::new();
 
     // Herdr app: it has spaces and tabs but no session id.
-    match run(Command::new("herdr-app").arg("ls"), COMMAND_TIMEOUT) {
-        Ok(output) if output.status.success() => {
-            let text = String::from_utf8_lossy(&output.stdout);
-            match parse_herdr_app(&text) {
-                Ok(terminals) => {
-                    let n = terminals.len();
-                    for t in terminals {
-                        merge_terminal(&mut merged, t);
-                    }
-                    notes.push(SourceNote {
-                        name: "herdr-app".into(),
-                        state: SourceState::Ok,
-                        detail: format!("{n} terminals"),
-                    });
-                }
-                Err(e) => notes.push(SourceNote {
-                    name: "herdr-app".into(),
-                    state: SourceState::Error,
-                    detail: e,
-                }),
+    if let Some(note) = observe(
+        run,
+        Command::new("herdr-app").arg("ls"),
+        "herdr-app",
+        Some("herdr-app ls failed"),
+        parse_herdr_app,
+        |terminals| {
+            let n = terminals.len();
+            for t in terminals {
+                merge_terminal(&mut merged, t);
             }
-        }
-        Ok(output) => {
-            let err = String::from_utf8_lossy(&output.stderr).trim().to_string();
-            notes.push(SourceNote {
-                name: "herdr-app".into(),
-                state: SourceState::Error,
-                detail: if err.is_empty() {
-                    "herdr-app ls failed".into()
-                } else {
-                    err
-                },
-            });
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => notes.push(SourceNote {
-            name: "herdr-app".into(),
-            state: SourceState::Missing,
-            detail: "herdr-app is not on PATH".into(),
-        }),
-        Err(e) => notes.push(SourceNote {
-            name: "herdr-app".into(),
-            state: SourceState::Error,
-            detail: format!("herdr-app: {e}"),
-        }),
+            format!("{n} terminals")
+        },
+    ) {
+        notes.push(note);
     }
 
     // One budget for `hc ls` and every `hc get`, so a hung `hc` stalls the
@@ -522,99 +493,83 @@ fn load_terminals(
     let deadline = Instant::now() + COMMAND_TIMEOUT;
     // Herdr Core: terminal labels and records carry the explicit session join.
     let mut addresses = Vec::new();
-    match run(Command::new("hc").args(["ls", "--json"]), COMMAND_TIMEOUT) {
-        Ok(output) if output.status.success() => {
-            let text = String::from_utf8_lossy(&output.stdout);
-            match parse_hc_ls(&text) {
-                Ok(list) => {
-                    addresses = list;
-                    notes.push(SourceNote {
-                        name: "hc".into(),
-                        state: SourceState::Ok,
-                        detail: format!("{} terminals", addresses.len()),
-                    });
-                }
-                Err(e) => notes.push(SourceNote {
-                    name: "hc".into(),
-                    state: SourceState::Error,
-                    detail: e,
-                }),
-            }
-        }
-        Ok(output) => {
-            let err = String::from_utf8_lossy(&output.stderr).trim().to_string();
-            notes.push(SourceNote {
-                name: "hc".into(),
-                state: SourceState::Error,
-                detail: if err.is_empty() {
-                    "hc ls failed".into()
-                } else {
-                    err
-                },
-            });
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => notes.push(SourceNote {
-            name: "hc".into(),
-            state: SourceState::Missing,
-            detail: "hc is not on PATH".into(),
-        }),
-        Err(e) => notes.push(SourceNote {
-            name: "hc".into(),
-            state: SourceState::Error,
-            detail: format!("hc: {e}"),
-        }),
+    if let Some(note) = observe(
+        run,
+        Command::new("hc").args(["ls", "--json"]),
+        "hc",
+        Some("hc ls failed"),
+        parse_hc_ls,
+        |list| {
+            let n = list.len();
+            addresses = list;
+            format!("{n} terminals")
+        },
+    ) {
+        notes.push(note);
     }
     hc_gets(&addresses, deadline, run, &mut merged, &mut notes);
 
     // Herdr terminal client: pane ids and the integration-reported session.
-    match run(
+    if let Some(note) = observe(
+        run,
         Command::new("herdr").arg("pane").arg("list"),
-        COMMAND_TIMEOUT,
+        "herdr",
+        // An empty stderr is an unconfigured client, not a fault to report.
+        None,
+        parse_herdr_panes,
+        |panes| {
+            let n = panes.len();
+            for t in panes {
+                merge_terminal(&mut merged, t);
+            }
+            format!("{n} panes")
+        },
     ) {
+        notes.push(note);
+    }
+
+    (merged.into_values().collect(), notes)
+}
+
+/// Run a terminal-listing command and note its outcome. `fallback` is the
+/// message for a failed run with nothing on stderr; `None` means that case is
+/// expected and stays silent. `listed` merges what the command printed and
+/// returns the detail for the ok note.
+fn observe<T>(
+    run: &impl Fn(&mut Command, Duration) -> io::Result<Output>,
+    command: &mut Command,
+    name: &'static str,
+    fallback: Option<&str>,
+    parse: impl Fn(&str) -> Result<Vec<T>, String>,
+    listed: impl FnOnce(Vec<T>) -> String,
+) -> Option<SourceNote> {
+    let note = |state, detail| {
+        Some(SourceNote {
+            name: name.into(),
+            state,
+            detail,
+        })
+    };
+    match run(command, COMMAND_TIMEOUT) {
         Ok(output) if output.status.success() => {
             let text = String::from_utf8_lossy(&output.stdout);
-            match parse_herdr_panes(&text) {
-                Ok(panes) => {
-                    let n = panes.len();
-                    for t in panes {
-                        merge_terminal(&mut merged, t);
-                    }
-                    notes.push(SourceNote {
-                        name: "herdr".into(),
-                        state: SourceState::Ok,
-                        detail: format!("{n} panes"),
-                    });
-                }
-                Err(e) => notes.push(SourceNote {
-                    name: "herdr".into(),
-                    state: SourceState::Error,
-                    detail: e,
-                }),
+            match parse(&text) {
+                Ok(items) => note(SourceState::Ok, listed(items)),
+                Err(e) => note(SourceState::Error, e),
             }
         }
         Ok(output) => {
             let err = String::from_utf8_lossy(&output.stderr).trim().to_string();
-            if !err.is_empty() {
-                notes.push(SourceNote {
-                    name: "herdr".into(),
-                    state: SourceState::Error,
-                    detail: err,
-                });
+            if err.is_empty() {
+                return fallback.and_then(|detail| note(SourceState::Error, detail.into()));
             }
+            note(SourceState::Error, err)
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => notes.push(SourceNote {
-            name: "herdr".into(),
-            state: SourceState::Missing,
-            detail: "herdr is not on PATH".into(),
-        }),
-        Err(e) => notes.push(SourceNote {
-            name: "herdr".into(),
-            state: SourceState::Error,
-            detail: format!("herdr: {e}"),
-        }),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            note(SourceState::Missing, format!("{name} is not on PATH"))
+        }
+        Err(e) => note(SourceState::Error, format!("{name}: {e}")),
     }
-
-    (merged.into_values().collect(), notes)
 }
 
 /// `hc get` for every terminal, under the budget `hc ls` started.
@@ -666,29 +621,20 @@ fn merge_terminal(into: &mut BTreeMap<String, TerminalObs>, t: TerminalObs) {
         .or_else(|| t.session.clone().map(|s| format!("session:{s}")))
         .unwrap_or_else(|| "unknown".to_string());
     let entry = into.entry(key).or_default();
-    if entry.address.is_none() {
-        entry.address = t.address;
-    }
-    if entry.pane.is_none() {
-        entry.pane = t.pane;
-    }
-    if t.session.is_some() {
-        entry.session = t.session;
-    }
-    if t.agent.is_some() {
-        entry.agent = t.agent;
-    }
-    if t.status.is_some() {
-        entry.status = t.status;
-    }
-    if t.title.is_some() {
-        entry.title = t.title;
-    }
-    if t.cwd.is_some() {
-        entry.cwd = t.cwd;
-    }
-    if t.place.is_some() {
-        entry.place = t.place;
+    // The first sighting of a place wins; a later source refines the rest.
+    entry.address = entry.address.take().or(t.address);
+    entry.pane = entry.pane.take().or(t.pane);
+    for (dst, src) in [
+        (&mut entry.session, t.session),
+        (&mut entry.agent, t.agent),
+        (&mut entry.status, t.status),
+        (&mut entry.title, t.title),
+        (&mut entry.cwd, t.cwd),
+        (&mut entry.place, t.place),
+    ] {
+        if src.is_some() {
+            *dst = src;
+        }
     }
     for (k, v) in t.labels {
         entry.labels.insert(k, v);
