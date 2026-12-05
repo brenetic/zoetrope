@@ -5,11 +5,18 @@
 //! prompt, or opens a pane.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{File, OpenOptions};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Child, Command, Output, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
+
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
+#[cfg(unix)]
+use std::os::unix::process::CommandExt;
 
 use anyhow::{Context, Result};
 use chrono::Utc;
@@ -34,7 +41,7 @@ pub fn load(options: &LoadOptions) -> Overview {
     let mut sources = Vec::new();
     let mut errors = Vec::new();
 
-    let (mut terminals, mut terminal_sources) = load_terminals();
+    let (mut terminals, mut terminal_sources) = load_terminals(&run);
     sources.append(&mut terminal_sources);
 
     let record = load_record(options, &mut sources, &mut errors);
@@ -82,7 +89,7 @@ pub fn load(options: &LoadOptions) -> Overview {
 
     if let Some(root) = options.bead.as_deref() {
         let tracker = tracker_or_worktree(options);
-        let (issues, note) = load_beads(&tracker, root);
+        let (issues, note) = load_beads(&tracker, root, &run);
         sources.push(note);
         let worktree = options
             .worktree
@@ -248,51 +255,100 @@ fn tracker_or_worktree(options: &LoadOptions) -> PathBuf {
 /// Longest wait for one external command. A healthy `bd export` or `hc ls`
 /// returns in well under a second; five keeps a hung binary from stalling
 /// the snapshot for longer than a key press feels broken.
-const COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) const COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Run one read-only command and give up after `timeout`. On expiry the
-/// child is killed and reaped, so a hung binary cannot hold the snapshot.
-fn run(command: &mut Command, timeout: Duration) -> io::Result<Output> {
+/// Distinguishes the temp files of concurrent commands in one process.
+static OUTPUT_SEQ: AtomicUsize = AtomicUsize::new(0);
+
+/// Run one read-only command and give up after `timeout`. No wait outlives
+/// it: output goes to a file, not a pipe, so a descendant that keeps the
+/// handle open cannot stall the read. On expiry the child and its process
+/// group are killed and the child is reaped.
+pub(crate) fn run(command: &mut Command, timeout: Duration) -> io::Result<Output> {
+    #[cfg(unix)]
+    command.process_group(0);
+    let (out_path, out) = output_file()?;
+    let (err_path, err) = output_file()?;
     let mut child = command
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stdin(Stdio::null())
+        .stdout(out)
+        .stderr(err)
         .spawn()?;
-    // Separate readers keep an output larger than the pipe buffer from
-    // blocking the child while this thread waits for it to exit.
-    let stdout = reader(child.stdout.take().unwrap());
-    let stderr = reader(child.stderr.take().unwrap());
     let deadline = Instant::now() + timeout;
     let status = loop {
         match child.try_wait()? {
             Some(status) => break status,
             None if Instant::now() < deadline => thread::sleep(Duration::from_millis(20)),
             None => {
-                // Reap even when the kill fails because the child just exited.
+                #[cfg(unix)]
+                kill_group(&child);
+                // Reap even when the kill failed because the child just exited.
                 let _ = child.kill();
                 child.wait()?;
-                return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    format!("timed out after {}s", timeout.as_secs()),
-                ));
+                let _ = std::fs::remove_file(&out_path);
+                let _ = std::fs::remove_file(&err_path);
+                return Err(timed_out(timeout));
             }
         }
     };
     Ok(Output {
         status,
-        stdout: stdout.join().unwrap_or_default(),
-        stderr: stderr.join().unwrap_or_default(),
+        stdout: drain(out_path),
+        stderr: drain(err_path),
     })
 }
 
-fn reader(mut pipe: impl Read + Send + 'static) -> thread::JoinHandle<Vec<u8>> {
-    thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = pipe.read_to_end(&mut buf);
-        buf
-    })
+fn timed_out(timeout: Duration) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::TimedOut,
+        format!("timed out after {}s", timeout.as_secs()),
+    )
 }
 
-fn load_beads(tracker: &Path, root: &str) -> (Result<Vec<BeadIssue>, String>, SourceNote) {
+/// Output goes to a private temp file, never a pipe: a descendant that
+/// inherits a pipe would hold its reader open past the deadline.
+fn output_file() -> io::Result<(PathBuf, File)> {
+    let path = std::env::temp_dir().join(format!(
+        "zoe-{}-{}.tmp",
+        std::process::id(),
+        OUTPUT_SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    options.mode(0o600);
+    let file = options.open(&path)?;
+    Ok((path, file))
+}
+
+fn drain(path: PathBuf) -> Vec<u8> {
+    let mut buf = Vec::new();
+    if let Ok(mut file) = File::open(&path) {
+        let _ = file.read_to_end(&mut buf);
+    }
+    // shortcut: on Windows a live descendant keeps the file open, the remove
+    // fails and one small file stays in the temp dir. Upgrade if that matters.
+    let _ = std::fs::remove_file(&path);
+    buf
+}
+
+/// Kill the process group the child leads, so a descendant it spawned goes
+/// with it. shortcut: only Unix has this; on Windows just the direct child is
+/// killed. Upgrade when a source is seen to spawn helpers that outlive it.
+#[cfg(unix)]
+fn kill_group(child: &Child) {
+    // SAFETY: `process_group(0)` made the child a group leader, so its id
+    // names a live process group, and this only queues a signal.
+    unsafe {
+        libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL);
+    }
+}
+
+fn load_beads(
+    tracker: &Path,
+    root: &str,
+    run: &impl Fn(&mut Command, Duration) -> io::Result<Output>,
+) -> (Result<Vec<BeadIssue>, String>, SourceNote) {
     // A tracker path is often the repository, but a caller may point at
     // `.beads` itself. `bd -C` wants the directory holding it (or a parent).
     let at = if tracker.file_name().is_some_and(|n| n == ".beads") {
@@ -408,7 +464,9 @@ pub fn parse_bd_export(text: &str) -> Result<Vec<BeadIssue>, String> {
     Ok(out)
 }
 
-fn load_terminals() -> (Vec<TerminalObs>, Vec<SourceNote>) {
+fn load_terminals(
+    run: &impl Fn(&mut Command, Duration) -> io::Result<Output>,
+) -> (Vec<TerminalObs>, Vec<SourceNote>) {
     let mut notes = Vec::new();
     let mut merged: BTreeMap<String, TerminalObs> = BTreeMap::new();
 
@@ -459,6 +517,9 @@ fn load_terminals() -> (Vec<TerminalObs>, Vec<SourceNote>) {
         }),
     }
 
+    // One budget for `hc ls` and every `hc get`, so a hung `hc` stalls the
+    // snapshot once rather than once per terminal.
+    let deadline = Instant::now() + COMMAND_TIMEOUT;
     // Herdr Core: terminal labels and records carry the explicit session join.
     let mut addresses = Vec::new();
     match run(Command::new("hc").args(["ls", "--json"]), COMMAND_TIMEOUT) {
@@ -503,22 +564,7 @@ fn load_terminals() -> (Vec<TerminalObs>, Vec<SourceNote>) {
             detail: format!("hc: {e}"),
         }),
     }
-    for address in addresses {
-        match run(
-            Command::new("hc").args(["get", &address, "--json"]),
-            COMMAND_TIMEOUT,
-        ) {
-            Ok(output) if output.status.success() => {
-                let text = String::from_utf8_lossy(&output.stdout);
-                if let Ok(terminal) = parse_hc_get(&address, &text) {
-                    merge_terminal(&mut merged, terminal);
-                }
-            }
-            // A terminal can disappear between list and get; that is stale, not
-            // an error worth covering the whole view.
-            _ => {}
-        }
-    }
+    hc_gets(&addresses, deadline, run, &mut merged, &mut notes);
 
     // Herdr terminal client: pane ids and the integration-reported session.
     match run(
@@ -569,6 +615,46 @@ fn load_terminals() -> (Vec<TerminalObs>, Vec<SourceNote>) {
     }
 
     (merged.into_values().collect(), notes)
+}
+
+/// `hc get` for every terminal, under the budget `hc ls` started.
+fn hc_gets(
+    addresses: &[String],
+    deadline: Instant,
+    run: &impl Fn(&mut Command, Duration) -> io::Result<Output>,
+    merged: &mut BTreeMap<String, TerminalObs>,
+    notes: &mut Vec<SourceNote>,
+) {
+    for address in addresses {
+        let left = deadline.saturating_duration_since(Instant::now());
+        let output = if left.is_zero() {
+            Err(timed_out(COMMAND_TIMEOUT))
+        } else {
+            run(Command::new("hc").args(["get", address, "--json"]), left)
+        };
+        match output {
+            Ok(output) if output.status.success() => {
+                let text = String::from_utf8_lossy(&output.stdout);
+                if let Ok(terminal) = parse_hc_get(address, &text) {
+                    merge_terminal(merged, terminal);
+                }
+            }
+            // A terminal can disappear between list and get; that is stale,
+            // not an error worth covering the whole view.
+            Ok(_) => {}
+            Err(e) => {
+                notes.push(SourceNote {
+                    name: "hc".into(),
+                    state: SourceState::Error,
+                    detail: format!("hc get {address}: {e}"),
+                });
+                // Nothing else can run under this budget.
+                if e.kind() == io::ErrorKind::TimedOut {
+                    break;
+                }
+            }
+        }
+    }
 }
 
 fn merge_terminal(into: &mut BTreeMap<String, TerminalObs>, t: TerminalObs) {
@@ -1007,32 +1093,182 @@ mod tests {
         assert_eq!(t.pane.as_deref(), Some("w1:p1"));
     }
 
-    #[cfg(unix)]
-    #[test]
-    fn a_hung_command_is_killed_and_reaped() {
-        let pid_file = std::env::temp_dir().join(format!("zoe-timeout-{}.pid", std::process::id()));
-        let script = format!("echo $$ > '{}'; exec sleep 30", pid_file.display());
-        let started = Instant::now();
-        let err = run(
-            Command::new("sh").args(["-c", &script]),
-            Duration::from_secs(1),
-        )
-        .unwrap_err();
-        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
-        assert!(started.elapsed() < Duration::from_secs(5));
+    /// The temp file a hung child in a test writes its pid to.
+    fn pid_file(tag: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("zoe-{tag}-{}.pid", std::process::id()))
+    }
 
+    /// A command that hangs for about 30 s after writing its pid to `path`.
+    #[cfg(unix)]
+    fn hanging_command(path: &Path) -> Command {
+        let script = format!("echo $$ > '{}'; exec sleep 30", path.display());
+        let mut command = Command::new("sh");
+        command.args(["-c", &script]);
+        command
+    }
+
+    /// A command that hangs for about 30 s after writing its pid to `path`.
+    #[cfg(windows)]
+    fn hanging_command(path: &Path) -> Command {
+        let script = format!(
+            "[IO.File]::WriteAllText('{}', [string]$PID); Start-Sleep 30",
+            path.display()
+        );
+        let mut command = Command::new("powershell");
+        command.args(["-NoProfile", "-Command", &script]);
+        command
+    }
+
+    #[cfg(unix)]
+    fn pid_is_gone(pid: &str) -> bool {
         // `kill -0` still finds a zombie, so this proves the child was reaped.
-        let pid: String = std::fs::read_to_string(&pid_file)
-            .unwrap()
+        !Command::new("kill")
+            .args(["-0", pid])
+            .status()
+            .is_ok_and(|status| status.success())
+    }
+
+    #[cfg(windows)]
+    fn pid_is_gone(pid: &str) -> bool {
+        Command::new("tasklist")
+            .args(["/FI", &format!("PID eq {pid}"), "/NH"])
+            .output()
+            .is_ok_and(|output| String::from_utf8_lossy(&output.stdout).contains("No tasks"))
+    }
+
+    /// Waits briefly: a signalled process dies once it is scheduled.
+    fn assert_gone(pid: &str, what: &str) {
+        for _ in 0..200 {
+            if pid_is_gone(pid) {
+                return;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        panic!("{what} outlived the expired command");
+    }
+
+    fn reported_pid(path: &Path) -> String {
+        let pid = std::fs::read_to_string(path)
+            .expect("the child wrote its pid")
             .trim()
             .to_string();
-        let _ = std::fs::remove_file(&pid_file);
+        let _ = std::fs::remove_file(path);
+        pid
+    }
+
+    #[test]
+    fn a_hung_command_is_killed_and_reaped() {
+        // Windows PowerShell takes longer to start, so it gets a longer limit.
+        #[cfg(unix)]
+        let timeout = Duration::from_secs(1);
+        #[cfg(windows)]
+        let timeout = Duration::from_secs(5);
+
+        let path = pid_file("hang");
+        let started = Instant::now();
+        let err = run(&mut hanging_command(&path), timeout).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(started.elapsed() < timeout + Duration::from_secs(10));
+        assert_gone(&reported_pid(&path), "the hung child");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_descendant_goes_with_an_expired_child() {
+        let path = pid_file("child");
+        let script = format!("sleep 30 & echo $! > '{}'; exec sleep 30", path.display());
+        let mut command = Command::new("sh");
+        command.args(["-c", &script]);
+        let err = run(&mut command, Duration::from_secs(1)).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert_gone(&reported_pid(&path), "the child's background process");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_retained_output_handle_does_not_extend_the_wait() {
+        let mut command = Command::new("sh");
+        command.args(["-c", "sleep 3 & exit 0"]);
+        let started = Instant::now();
+        let output = run(&mut command, Duration::from_secs(2)).unwrap();
+        assert!(output.status.success());
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_hung_command_reaches_the_view_as_a_source_error() {
+        let hung = |_: &mut Command, limit: Duration| {
+            let mut command = Command::new("sh");
+            command.args(["-c", "sleep 30"]);
+            run(&mut command, limit.min(Duration::from_secs(1)))
+        };
+        let (issues, note) = load_beads(Path::new("/repo"), "root", &hung);
+        assert!(issues.is_err());
+        assert_eq!(note.state, SourceState::Error);
+        assert!(note.detail.contains("timed out"), "{}", note.detail);
+    }
+
+    fn successful_output(stdout: &[u8]) -> Output {
+        Output {
+            status: std::process::ExitStatus::default(),
+            stdout: stdout.to_vec(),
+            stderr: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_timed_out_hc_get_is_a_source_error() {
+        let gets = AtomicUsize::new(0);
+        let run = |command: &mut Command, limit: Duration| match format!("{command:?}").as_str() {
+            line if line.contains("\"get\"") => {
+                gets.fetch_add(1, Ordering::SeqCst);
+                Err(timed_out(limit))
+            }
+            line if line.starts_with("\"hc\"") => Ok(successful_output(
+                br#"{"terminals":[{"address":"t1"},{"address":"t2"},{"address":"t3"}]}"#,
+            )),
+            _ => Err(io::Error::new(io::ErrorKind::NotFound, "not installed")),
+        };
+        let (_, notes) = load_terminals(&run);
+        let error = notes
+            .iter()
+            .find(|note| note.state == SourceState::Error && note.detail.contains("timed out"))
+            .unwrap_or_else(|| panic!("no timed out note in {notes:?}"));
+        assert_eq!(error.name, "hc");
+        assert!(error.detail.contains("hc get"), "{}", error.detail);
+        // The first `hc get` used up the budget, so no second one was started.
+        assert_eq!(gets.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn hc_gets_share_one_budget() {
+        let gets = AtomicUsize::new(0);
+        let run = |_: &mut Command, _: Duration| {
+            gets.fetch_add(1, Ordering::SeqCst);
+            thread::sleep(Duration::from_millis(30));
+            Ok(successful_output(b"{}"))
+        };
+        let addresses: Vec<String> = (0..50).map(|n| format!("t{n}")).collect();
+        let (mut merged, mut notes) = (BTreeMap::new(), Vec::new());
+        hc_gets(
+            &addresses,
+            Instant::now() + Duration::from_millis(100),
+            &run,
+            &mut merged,
+            &mut notes,
+        );
+        // Each get takes 30 ms, so a 100 ms budget stops them after a few.
         assert!(
-            !Command::new("kill")
-                .args(["-0", &pid])
-                .status()
-                .unwrap()
-                .success()
+            gets.load(Ordering::SeqCst) < 10,
+            "{} gets ran",
+            gets.load(Ordering::SeqCst)
+        );
+        assert!(
+            notes
+                .iter()
+                .any(|note| note.state == SourceState::Error && note.detail.contains("timed out")),
+            "{notes:?}"
         );
     }
 

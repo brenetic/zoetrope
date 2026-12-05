@@ -39,9 +39,15 @@ pub async fn run(options: LoadOptions, refresh: Duration) -> Result<()> {
     let mut view = View::new(initial).with_options(options.clone());
     let mut terminal = ratatui::init();
 
-    let (tx, mut rx) = mpsc::channel::<Overview>(2);
+    let (tx, mut rx) = mpsc::channel::<Update>(2);
     let (refresh_tx, refresh_rx) = mpsc::unbounded_channel::<()>();
-    tokio::spawn(refresh_loop(options, refresh, refresh_rx, tx, source::load));
+    tokio::spawn(refresh_loop(
+        options,
+        refresh,
+        refresh_rx,
+        tx.clone(),
+        source::load,
+    ));
 
     let (event_tx, mut event_rx) = mpsc::unbounded_channel();
     tokio::spawn(async move {
@@ -60,7 +66,10 @@ pub async fn run(options: LoadOptions, refresh: Duration) -> Result<()> {
         }
         tokio::select! {
             _ = tick.tick() => {}
-            Some(snapshot) = rx.recv() => view.replace(snapshot),
+            Some(update) = rx.recv() => match update {
+                Update::Snapshot(snapshot) => view.replace(*snapshot),
+                Update::Message(message) => view.message = Some(message),
+            },
             Some(event) = event_rx.recv() => {
                 match view.handle(event) {
                     Action::None => {}
@@ -79,6 +88,26 @@ pub async fn run(options: LoadOptions, refresh: Duration) -> Result<()> {
                             Err(e) => view.message = Some(format!("could not open the session graph: {e}")),
                         }
                     }
+                    Action::Focus(terminal) => {
+                        // Off the draw loop: a wedged Herdr must not stop drawing or key input.
+                        let label = terminal
+                            .address
+                            .as_deref()
+                            .or(terminal.pane.as_deref())
+                            .unwrap_or("terminal")
+                            .to_string();
+                        let tx = tx.clone();
+                        tokio::spawn(async move {
+                            let outcome =
+                                tokio::task::spawn_blocking(move || focus(&terminal)).await;
+                            let message = match outcome {
+                                Ok(Ok(())) => format!("focused {label}"),
+                                Ok(Err(e)) => e,
+                                Err(e) => format!("could not focus {label}: {e}"),
+                            };
+                            let _ = tx.send(Update::Message(message)).await;
+                        });
+                    }
                 }
             }
         }
@@ -95,12 +124,14 @@ async fn refresh_loop<F>(
     options: LoadOptions,
     refresh: Duration,
     mut manual: mpsc::UnboundedReceiver<()>,
-    tx: mpsc::Sender<Overview>,
+    tx: mpsc::Sender<Update>,
     load: F,
 ) where
     F: Fn(&LoadOptions) -> Overview + Send + Sync + 'static,
 {
     let mut tick = tokio::time::interval(refresh);
+    // A load slower than the period must not queue ticks and then run them back to back.
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     tick.tick().await; // The immediate first tick; the view already has data.
     let load = Arc::new(load);
     loop {
@@ -121,13 +152,30 @@ async fn refresh_loop<F>(
         while manual.try_recv().is_ok() {}
         match snapshot {
             Ok(snapshot) => {
-                if tx.send(snapshot).await.is_err() {
+                if tx.send(Update::Snapshot(Box::new(snapshot))).await.is_err() {
                     break;
                 }
             }
-            Err(_) => break,
+            // Report a load that panicked and carry on: the next tick retries,
+            // so the view is not left frozen on a stale snapshot without a word.
+            Err(e) => {
+                if tx
+                    .send(Update::Message(format!("refresh failed: {e}")))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
         }
     }
+}
+
+/// What the refresh loop hands the event loop.
+#[derive(Debug)]
+enum Update {
+    Snapshot(Box<Overview>),
+    Message(String),
 }
 
 struct View {
@@ -144,6 +192,7 @@ enum Action {
     Quit,
     Refresh,
     OpenGraph(Vec<String>),
+    Focus(Box<TerminalObs>),
 }
 
 impl View {
@@ -226,30 +275,16 @@ impl View {
                 Action::None
             }
             KeyCode::Char('r') | KeyCode::Char('R') => Action::Refresh,
-            KeyCode::Char('f') | KeyCode::Char('F') => {
-                match self.selected_terminal() {
-                    Some(terminal) => match focus(&terminal) {
-                        Ok(()) => {
-                            self.message = Some(format!(
-                                "focused {}",
-                                terminal
-                                    .address
-                                    .as_deref()
-                                    .or(terminal.pane.as_deref())
-                                    .unwrap_or("terminal")
-                            ));
-                        }
-                        Err(e) => self.message = Some(e),
-                    },
-                    None => {
-                        self.message = Some(
-                            "no explicit terminal association for this row; nothing was focused"
-                                .to_string(),
-                        );
-                    }
+            KeyCode::Char('f') | KeyCode::Char('F') => match self.selected_terminal() {
+                Some(terminal) => Action::Focus(Box::new(terminal.clone())),
+                None => {
+                    self.message = Some(
+                        "no explicit terminal association for this row; nothing was focused"
+                            .to_string(),
+                    );
+                    Action::None
                 }
-                Action::None
-            }
+            },
             KeyCode::Char('g') | KeyCode::Char('G') => match self.open_graph_args() {
                 Some(args) => Action::OpenGraph(args),
                 None => {
@@ -924,7 +959,7 @@ fn focus(t: &TerminalObs) -> std::result::Result<(), String> {
 }
 
 fn run_command(program: &str, args: &[&str]) -> std::result::Result<(), String> {
-    match Command::new(program).args(args).output() {
+    match source::run(Command::new(program).args(args), source::COMMAND_TIMEOUT) {
         Ok(output) if output.status.success() => Ok(()),
         Ok(output) => {
             let err = String::from_utf8_lossy(&output.stderr).trim().to_string();
@@ -942,57 +977,172 @@ fn run_command(program: &str, args: &[&str]) -> std::result::Result<(), String> 
 mod tests {
     use super::*;
     use std::sync::Barrier;
+    use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Instant;
+
+    /// A load that records when each call started and ended, and the most
+    /// calls that were in flight at once.
+    #[derive(Default)]
+    struct Recorder {
+        calls: AtomicUsize,
+        in_flight: AtomicUsize,
+        peak: AtomicUsize,
+        spans: Mutex<Vec<(Instant, Instant)>>,
+        /// The first call waits at the gate when there is one.
+        gate: Option<Barrier>,
+        /// How long the first call sleeps when there is no gate.
+        first_delay: Duration,
+    }
+
+    fn counting_load(
+        recorder: Arc<Recorder>,
+    ) -> impl Fn(&LoadOptions) -> Overview + Send + Sync + 'static {
+        move |_: &LoadOptions| {
+            let start = Instant::now();
+            let live = recorder.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+            recorder.peak.fetch_max(live, Ordering::SeqCst);
+            if recorder.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                if let Some(gate) = &recorder.gate {
+                    gate.wait();
+                } else {
+                    std::thread::sleep(recorder.first_delay);
+                }
+            }
+            recorder.in_flight.fetch_sub(1, Ordering::SeqCst);
+            recorder.spans.lock().unwrap().push((start, Instant::now()));
+            Overview::empty(OverviewMode::Agents, "test")
+        }
+    }
+
+    /// Waits for a held load, presses `r` while it is held, then lets it
+    /// finish and takes the first snapshot.
+    async fn press_r_during_a_held_load(
+        recorder: &Arc<Recorder>,
+        manual: &mpsc::UnboundedSender<()>,
+        rx: &mut mpsc::Receiver<Update>,
+    ) {
+        until(|| recorder.in_flight.load(Ordering::SeqCst) == 1).await;
+        manual.send(()).unwrap();
+        let gate = Arc::clone(recorder);
+        std::thread::spawn(move || gate.gate.as_ref().unwrap().wait());
+        assert!(matches!(rx.recv().await, Some(Update::Snapshot(_))));
+    }
+
+    fn start(
+        period: Duration,
+        recorder: Arc<Recorder>,
+    ) -> (mpsc::UnboundedSender<()>, mpsc::Receiver<Update>) {
+        let (tx, rx) = mpsc::channel(2);
+        let (manual, manual_rx) = mpsc::unbounded_channel();
+        tokio::spawn(refresh_loop(
+            LoadOptions::default(),
+            period,
+            manual_rx,
+            tx,
+            counting_load(recorder),
+        ));
+        (manual, rx)
+    }
+
+    async fn until(mut condition: impl FnMut() -> bool) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !condition() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("the condition was never met");
+    }
 
     #[tokio::test]
     async fn a_manual_refresh_during_a_load_is_dropped() {
+        let recorder = Arc::new(Recorder {
+            gate: Some(Barrier::new(2)),
+            ..Default::default()
+        });
+        let (manual, mut rx) = start(Duration::from_secs(3600), Arc::clone(&recorder));
+        manual.send(()).unwrap();
+        press_r_during_a_held_load(&recorder, &manual, &mut rx).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(recorder.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(recorder.peak.load(Ordering::SeqCst), 1);
+
+        // Idle again, `r` loads.
+        manual.send(()).unwrap();
+        assert!(matches!(rx.recv().await, Some(Update::Snapshot(_))));
+        assert_eq!(recorder.calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn a_manual_refresh_during_a_timer_refresh_is_dropped() {
+        // A 20 ms period, so the held first load is the timer's.
+        let recorder = Arc::new(Recorder {
+            gate: Some(Barrier::new(2)),
+            ..Default::default()
+        });
+        let (manual, mut rx) = start(Duration::from_millis(20), Arc::clone(&recorder));
+        press_r_during_a_held_load(&recorder, &manual, &mut rx).await;
+        for _ in 0..3 {
+            assert!(matches!(rx.recv().await, Some(Update::Snapshot(_))));
+        }
+        assert_eq!(recorder.peak.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_slow_load_does_not_burst_missed_timer_refreshes() {
+        let period = Duration::from_millis(40);
+        let recorder = Arc::new(Recorder {
+            first_delay: Duration::from_millis(150),
+            ..Default::default()
+        });
+        let (_manual, mut rx) = start(period, Arc::clone(&recorder));
+        // Keep taking snapshots so the loop is never held up by a full channel.
+        while recorder.spans.lock().unwrap().len() < 4 {
+            tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                .await
+                .expect("the refresh loop stalled")
+                .expect("the refresh loop ended");
+        }
+        let spans = recorder.spans.lock().unwrap().clone();
+        // The tick that fell due during the slow load runs straight after it.
+        // Every later one waits for its own turn instead of bursting.
+        for pair in spans.windows(2).skip(1) {
+            assert!(pair[1].0 - pair[0].1 >= period / 2, "{spans:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_panicking_load_is_reported_and_refresh_carries_on() {
         let calls = Arc::new(AtomicUsize::new(0));
-        let in_flight = Arc::new(AtomicUsize::new(0));
-        let peak = Arc::new(AtomicUsize::new(0));
-        let release = Arc::new(Barrier::new(2));
         let load = {
-            let (calls, in_flight, peak, release) = (
-                Arc::clone(&calls),
-                Arc::clone(&in_flight),
-                Arc::clone(&peak),
-                Arc::clone(&release),
-            );
+            let calls = Arc::clone(&calls);
             move |_: &LoadOptions| {
-                let n = calls.fetch_add(1, Ordering::SeqCst) + 1;
-                let live = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
-                peak.fetch_max(live, Ordering::SeqCst);
-                // The first load hangs until the test has pressed `r`.
-                if n == 1 {
-                    release.wait();
+                if calls.fetch_add(1, Ordering::SeqCst) == 1 {
+                    panic!("the load failed");
                 }
-                in_flight.fetch_sub(1, Ordering::SeqCst);
                 Overview::empty(OverviewMode::Agents, "test")
             }
         };
         let (tx, mut rx) = mpsc::channel(2);
-        let (refresh_tx, refresh_rx) = mpsc::unbounded_channel();
+        let (manual, manual_rx) = mpsc::unbounded_channel();
         tokio::spawn(refresh_loop(
             LoadOptions::default(),
             Duration::from_secs(3600),
-            refresh_rx,
+            manual_rx,
             tx,
             load,
         ));
 
-        refresh_tx.send(()).unwrap();
-        while in_flight.load(Ordering::SeqCst) == 0 {
-            tokio::time::sleep(Duration::from_millis(1)).await;
+        manual.send(()).unwrap();
+        assert!(matches!(rx.recv().await, Some(Update::Snapshot(_))));
+        manual.send(()).unwrap();
+        match rx.recv().await {
+            Some(Update::Message(message)) => assert!(message.contains("refresh failed")),
+            other => panic!("expected a failure message, got {other:?}"),
         }
-        refresh_tx.send(()).unwrap();
-        std::thread::spawn(move || release.wait());
-        rx.recv().await.unwrap();
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
-        assert_eq!(peak.load(Ordering::SeqCst), 1);
-
-        // Idle again, `r` loads.
-        refresh_tx.send(()).unwrap();
-        rx.recv().await.unwrap();
-        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        // The loop is still alive, so `r` still works.
+        manual.send(()).unwrap();
+        assert!(matches!(rx.recv().await, Some(Update::Snapshot(_))));
     }
 }

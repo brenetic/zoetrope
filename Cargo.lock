@@ -1736,6 +1736,7 @@ dependencies = [
  "crossterm",
  "futures",
  "imbl",
+ "libc",
  "rataflow",
  "ratatui",
  "rusqlite",
