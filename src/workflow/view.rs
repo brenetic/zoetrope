@@ -6,6 +6,7 @@
 
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -39,22 +40,8 @@ pub async fn run(options: LoadOptions, refresh: Duration) -> Result<()> {
     let mut terminal = ratatui::init();
 
     let (tx, mut rx) = mpsc::channel::<Overview>(2);
-    tokio::spawn(async move {
-        let mut tick = tokio::time::interval(refresh);
-        tick.tick().await; // The immediate first tick; the view already has data.
-        loop {
-            tick.tick().await;
-            let options = options.clone();
-            match tokio::task::spawn_blocking(move || source::load(&options)).await {
-                Ok(snapshot) => {
-                    if tx.send(snapshot).await.is_err() {
-                        break;
-                    }
-                }
-                Err(_) => break,
-            }
-        }
-    });
+    let (refresh_tx, refresh_rx) = mpsc::unbounded_channel::<()>();
+    tokio::spawn(refresh_loop(options, refresh, refresh_rx, tx, source::load));
 
     let (event_tx, mut event_rx) = mpsc::unbounded_channel();
     tokio::spawn(async move {
@@ -79,10 +66,7 @@ pub async fn run(options: LoadOptions, refresh: Duration) -> Result<()> {
                     Action::None => {}
                     Action::Quit => break Ok(()),
                     Action::Refresh => {
-                        let options = view.options.clone();
-                        if let Ok(snapshot) = tokio::task::spawn_blocking(move || source::load(&options)).await {
-                            view.replace(snapshot);
-                        }
+                        let _ = refresh_tx.send(());
                     }
                     Action::OpenGraph(args) => {
                         ratatui::restore();
@@ -102,6 +86,48 @@ pub async fn run(options: LoadOptions, refresh: Duration) -> Result<()> {
 
     ratatui::restore();
     result
+}
+
+/// The only place a snapshot is loaded after start, so the timer and the
+/// manual refresh never run at once. A manual refresh that arrives while a
+/// load is in flight is dropped: that load is about to update the view.
+async fn refresh_loop<F>(
+    options: LoadOptions,
+    refresh: Duration,
+    mut manual: mpsc::UnboundedReceiver<()>,
+    tx: mpsc::Sender<Overview>,
+    load: F,
+) where
+    F: Fn(&LoadOptions) -> Overview + Send + Sync + 'static,
+{
+    let mut tick = tokio::time::interval(refresh);
+    tick.tick().await; // The immediate first tick; the view already has data.
+    let load = Arc::new(load);
+    loop {
+        tokio::select! {
+            _ = tick.tick() => {}
+            request = manual.recv() => {
+                // `None` only once the view is gone.
+                if request.is_none() {
+                    break;
+                }
+            }
+        }
+        let snapshot = {
+            let options = options.clone();
+            let load = Arc::clone(&load);
+            tokio::task::spawn_blocking(move || load(&options)).await
+        };
+        while manual.try_recv().is_ok() {}
+        match snapshot {
+            Ok(snapshot) => {
+                if tx.send(snapshot).await.is_err() {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
 }
 
 struct View {
@@ -909,5 +935,64 @@ fn run_command(program: &str, args: &[&str]) -> std::result::Result<(), String> 
             })
         }
         Err(e) => Err(format!("{program}: {e}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Barrier;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[tokio::test]
+    async fn a_manual_refresh_during_a_load_is_dropped() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let release = Arc::new(Barrier::new(2));
+        let load = {
+            let (calls, in_flight, peak, release) = (
+                Arc::clone(&calls),
+                Arc::clone(&in_flight),
+                Arc::clone(&peak),
+                Arc::clone(&release),
+            );
+            move |_: &LoadOptions| {
+                let n = calls.fetch_add(1, Ordering::SeqCst) + 1;
+                let live = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                peak.fetch_max(live, Ordering::SeqCst);
+                // The first load hangs until the test has pressed `r`.
+                if n == 1 {
+                    release.wait();
+                }
+                in_flight.fetch_sub(1, Ordering::SeqCst);
+                Overview::empty(OverviewMode::Agents, "test")
+            }
+        };
+        let (tx, mut rx) = mpsc::channel(2);
+        let (refresh_tx, refresh_rx) = mpsc::unbounded_channel();
+        tokio::spawn(refresh_loop(
+            LoadOptions::default(),
+            Duration::from_secs(3600),
+            refresh_rx,
+            tx,
+            load,
+        ));
+
+        refresh_tx.send(()).unwrap();
+        while in_flight.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        refresh_tx.send(()).unwrap();
+        std::thread::spawn(move || release.wait());
+        rx.recv().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(peak.load(Ordering::SeqCst), 1);
+
+        // Idle again, `r` loads.
+        refresh_tx.send(()).unwrap();
+        rx.recv().await.unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 }
