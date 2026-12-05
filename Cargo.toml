@@ -104,6 +104,11 @@ imbl = "7.0.1"
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 chrono = { version = "0.4", features = ["wasmbind"] }
 
+# Unix only: `kill` an expired command's whole process group, since std can
+# only kill the direct child. Already compiled on this platform through crossterm.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [[bin]]
 # The crate is `zoetrope`; the command you type is `zoe`.
 name = "zoe"

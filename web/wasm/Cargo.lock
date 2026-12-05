@@ -1106,6 +1106,7 @@ version = "0.2.0"
 dependencies = [
  "chrono",
  "imbl",
+ "libc",
  "rataflow",
  "ratatui",
  "serde",

@@ -196,8 +196,12 @@ returns to the workflow overview and resumes its refresh.
   and long values are truncated by the renderer.
 - Git and PR references are shown only when already recorded (`external_ref` or
   a record field). There is no network polling.
-- `bd export` and the Herdr commands have no explicit timeout in this first
-  version. They run off the UI thread, so a hung command stalls refresh, not
+- Every external command (`bd export`, `herdr-app ls`, `herdr pane list`,
+  `hc ls` and the `hc get` calls) is bounded. A read that does not finish
+  within five seconds is killed, together with any process it spawned, and
+  shown as a source error that says it timed out. `hc ls` and its `hc get`
+  calls share one five second budget. The `f` focus command has the same
+  limit. They run off the UI thread, so a slow command delays a refresh, not
   input.
 - Live refresh re-reads the named sessions. On a large run this is more work
   than a persistent cache would be; `--refresh` trades freshness for cost.
