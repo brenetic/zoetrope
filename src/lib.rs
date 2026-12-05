@@ -46,3 +46,5 @@ pub mod autopilot;
 pub mod handler;
 #[cfg(feature = "native")]
 pub mod tui;
+#[cfg(feature = "native")]
+pub mod workflow;

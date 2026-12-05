@@ -99,6 +99,19 @@ a split and a tab as well, and the plugin's
 [README](https://github.com/furkankly/zoetrope/blob/main/herdr-plugin/README.md)
 covers both.
 
+For work spread across several agents, `zoe workflow` opens a read-only overview
+of stages, dependencies, assigned agents and live terminal activity. It reads a
+Beads run, a coordinator's JSON record, or, when neither exists, groups agents by
+Herdr space. In Herdr desktop:
+
+```bash
+herdr-app do tab.new --name workflow --folder "$PWD" \
+  --argv '["zoe","workflow","<bead-id>"]'
+```
+
+See [`docs/WORKFLOW.md`](docs/WORKFLOW.md) for the record format, the explicit
+`agent_session` and `agent_pane` associations, and the fallback behaviour.
+
 ![the zoetrope plugin opening a Claude Code pane's session as a graph inside Herdr](https://raw.githubusercontent.com/furkankly/zoetrope/main/assets/zoetrope-herdr.gif)
 
 ## Usage
@@ -111,7 +124,10 @@ zoe <id>                     # replay a session by id, or a unique prefix of one
 zoe <file.jsonl> --follow    # open a recording at its live edge
 zoe <file.jsonl> --speed N   # playback speed (default 8.0)
 zoe --provider codex ...     # force the format instead of detecting it from the file
-    zoe inspect <file|id>        # print the session tree and exit (no TUI)
+zoe inspect <file|id>        # print the session tree and exit (no TUI)
+zoe workflow                 # agents grouped by Herdr place, no workflow record
+zoe workflow <bead-id>       # stages and dependencies from a Beads run
+zoe workflow --record run.json
 ```
 
 This fork also reads OpenCode V2 sessions from its local SQLite database in read-only mode:
