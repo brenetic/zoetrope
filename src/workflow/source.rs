@@ -5,8 +5,11 @@
 //! prompt, or opens a pane.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use chrono::Utc;
@@ -242,6 +245,53 @@ fn tracker_or_worktree(options: &LoadOptions) -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
+/// Longest wait for one external command. A healthy `bd export` or `hc ls`
+/// returns in well under a second; five keeps a hung binary from stalling
+/// the snapshot for longer than a key press feels broken.
+const COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Run one read-only command and give up after `timeout`. On expiry the
+/// child is killed and reaped, so a hung binary cannot hold the snapshot.
+fn run(command: &mut Command, timeout: Duration) -> io::Result<Output> {
+    let mut child = command
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    // Separate readers keep an output larger than the pipe buffer from
+    // blocking the child while this thread waits for it to exit.
+    let stdout = reader(child.stdout.take().unwrap());
+    let stderr = reader(child.stderr.take().unwrap());
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait()? {
+            Some(status) => break status,
+            None if Instant::now() < deadline => thread::sleep(Duration::from_millis(20)),
+            None => {
+                // Reap even when the kill fails because the child just exited.
+                let _ = child.kill();
+                child.wait()?;
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!("timed out after {}s", timeout.as_secs()),
+                ));
+            }
+        }
+    };
+    Ok(Output {
+        status,
+        stdout: stdout.join().unwrap_or_default(),
+        stderr: stderr.join().unwrap_or_default(),
+    })
+}
+
+fn reader(mut pipe: impl Read + Send + 'static) -> thread::JoinHandle<Vec<u8>> {
+    thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = pipe.read_to_end(&mut buf);
+        buf
+    })
+}
+
 fn load_beads(tracker: &Path, root: &str) -> (Result<Vec<BeadIssue>, String>, SourceNote) {
     // A tracker path is often the repository, but a caller may point at
     // `.beads` itself. `bd -C` wants the directory holding it (or a parent).
@@ -250,12 +300,22 @@ fn load_beads(tracker: &Path, root: &str) -> (Result<Vec<BeadIssue>, String>, So
     } else {
         tracker
     };
-    let output = Command::new("bd")
-        .arg("--readonly")
-        .arg("-C")
-        .arg(at)
-        .arg("export")
-        .output();
+    let output = run(
+        Command::new("bd")
+            .arg("--readonly")
+            .arg("-C")
+            .arg(at)
+            .arg("export"),
+        COMMAND_TIMEOUT,
+    );
+    beads_result(output, at, root)
+}
+
+fn beads_result(
+    output: io::Result<Output>,
+    at: &Path,
+    root: &str,
+) -> (Result<Vec<BeadIssue>, String>, SourceNote) {
     match output {
         Ok(output) if output.status.success() => {
             let text = String::from_utf8_lossy(&output.stdout);
@@ -353,7 +413,7 @@ fn load_terminals() -> (Vec<TerminalObs>, Vec<SourceNote>) {
     let mut merged: BTreeMap<String, TerminalObs> = BTreeMap::new();
 
     // Herdr app: it has spaces and tabs but no session id.
-    match Command::new("herdr-app").arg("ls").output() {
+    match run(Command::new("herdr-app").arg("ls"), COMMAND_TIMEOUT) {
         Ok(output) if output.status.success() => {
             let text = String::from_utf8_lossy(&output.stdout);
             match parse_herdr_app(&text) {
@@ -401,7 +461,7 @@ fn load_terminals() -> (Vec<TerminalObs>, Vec<SourceNote>) {
 
     // Herdr Core: terminal labels and records carry the explicit session join.
     let mut addresses = Vec::new();
-    match Command::new("hc").args(["ls", "--json"]).output() {
+    match run(Command::new("hc").args(["ls", "--json"]), COMMAND_TIMEOUT) {
         Ok(output) if output.status.success() => {
             let text = String::from_utf8_lossy(&output.stdout);
             match parse_hc_ls(&text) {
@@ -444,10 +504,10 @@ fn load_terminals() -> (Vec<TerminalObs>, Vec<SourceNote>) {
         }),
     }
     for address in addresses {
-        match Command::new("hc")
-            .args(["get", &address, "--json"])
-            .output()
-        {
+        match run(
+            Command::new("hc").args(["get", &address, "--json"]),
+            COMMAND_TIMEOUT,
+        ) {
             Ok(output) if output.status.success() => {
                 let text = String::from_utf8_lossy(&output.stdout);
                 if let Ok(terminal) = parse_hc_get(&address, &text) {
@@ -461,7 +521,10 @@ fn load_terminals() -> (Vec<TerminalObs>, Vec<SourceNote>) {
     }
 
     // Herdr terminal client: pane ids and the integration-reported session.
-    match Command::new("herdr").arg("pane").arg("list").output() {
+    match run(
+        Command::new("herdr").arg("pane").arg("list"),
+        COMMAND_TIMEOUT,
+    ) {
         Ok(output) if output.status.success() => {
             let text = String::from_utf8_lossy(&output.stdout);
             match parse_herdr_panes(&text) {
@@ -942,5 +1005,43 @@ mod tests {
         let t = &parse_herdr_panes(cli).unwrap()[0];
         assert_eq!(t.session.as_deref(), Some("abc"));
         assert_eq!(t.pane.as_deref(), Some("w1:p1"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_hung_command_is_killed_and_reaped() {
+        let pid_file = std::env::temp_dir().join(format!("zoe-timeout-{}.pid", std::process::id()));
+        let script = format!("echo $$ > '{}'; exec sleep 30", pid_file.display());
+        let started = Instant::now();
+        let err = run(
+            Command::new("sh").args(["-c", &script]),
+            Duration::from_secs(1),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(started.elapsed() < Duration::from_secs(5));
+
+        // `kill -0` still finds a zombie, so this proves the child was reaped.
+        let pid: String = std::fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .to_string();
+        let _ = std::fs::remove_file(&pid_file);
+        assert!(
+            !Command::new("kill")
+                .args(["-0", &pid])
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+
+    #[test]
+    fn a_timed_out_bd_export_is_a_source_error() {
+        let timed_out = Err(io::Error::new(io::ErrorKind::TimedOut, "timed out"));
+        let (issues, note) = beads_result(timed_out, Path::new("/repo"), "root");
+        assert!(issues.is_err());
+        assert_eq!(note.state, SourceState::Error);
+        assert!(note.detail.contains("timed out"), "{}", note.detail);
     }
 }
