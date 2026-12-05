@@ -11,6 +11,7 @@
 //! zoe <file> --speed N      playback speed multiplier (default 8.0)
 //! zoe --provider <name> ... force the transcript format instead of detecting it
 //! zoe inspect <file|id|dir> headless: print the session tree + info
+//! zoe workflow [<bead-id>] [--record <file>] [--tracker <path>] [--worktree <path>]
 //! ```
 
 use std::path::PathBuf;
@@ -55,6 +56,15 @@ pub enum Cli {
         provider: Option<Provider>,
         opencode: bool,
     },
+    /// Read-only overview across several stages and agents. A Beads run root, a
+    /// coordinator's JSON record, or neither (agents grouped by Herdr place).
+    Workflow {
+        bead: Option<String>,
+        record: Option<PathBuf>,
+        tracker: Option<PathBuf>,
+        worktree: Option<PathBuf>,
+        refresh_secs: u64,
+    },
 }
 
 /// Default replay speed multiplier.
@@ -73,9 +83,15 @@ USAGE:
     zoe --opencode          select an OpenCode session
     zoe --provider <name>   force the format (claude, codex) instead of detecting it
     zoe inspect <file|id>   headless: print the session tree + info
+    zoe workflow [<bead>]   read-only overview of a workflow run, or agents
+    zoe workflow --record <file>  overview from a coordinator's JSON record
+    zoe workflow <bead> --tracker <path> [--worktree <path>]
+                             use a Beads workspace outside the target worktree
     zoe --version           print the version and exit
 
 Once open, scrub/follow/pause/go-live are available no matter how you launched.";
+
+const DEFAULT_WORKFLOW_REFRESH_SECS: u64 = 5;
 
 /// Parse `std::env::args` into a [`Cli`]. Returns a usage error on bad input.
 fn parse_cli(args: impl Iterator<Item = String>) -> Result<Cli> {
@@ -119,6 +135,68 @@ fn parse_cli(args: impl Iterator<Item = String>) -> Result<Cli> {
             target,
             provider,
             opencode,
+        });
+    }
+
+    // `workflow` is its own read-only view; it does not touch the session graph.
+    if args.peek().map(String::as_str) == Some("workflow") {
+        args.next();
+        let mut bead: Option<String> = None;
+        let mut record: Option<PathBuf> = None;
+        let mut tracker: Option<PathBuf> = None;
+        let mut worktree: Option<PathBuf> = None;
+        let mut refresh_secs = DEFAULT_WORKFLOW_REFRESH_SECS;
+        while let Some(arg) = args.next() {
+            match arg.as_str() {
+                "-h" | "--help" => {
+                    println!("{USAGE}");
+                    std::process::exit(0);
+                }
+                "--record" => {
+                    let v = args
+                        .next()
+                        .ok_or_else(|| anyhow!("--record requires a path\n\n{USAGE}"))?;
+                    record = Some(PathBuf::from(v));
+                }
+                "--tracker" => {
+                    let v = args
+                        .next()
+                        .ok_or_else(|| anyhow!("--tracker requires a path\n\n{USAGE}"))?;
+                    tracker = Some(PathBuf::from(v));
+                }
+                "--worktree" => {
+                    let v = args
+                        .next()
+                        .ok_or_else(|| anyhow!("--worktree requires a path\n\n{USAGE}"))?;
+                    worktree = Some(PathBuf::from(v));
+                }
+                "--refresh" => {
+                    let v = args
+                        .next()
+                        .ok_or_else(|| anyhow!("--refresh requires seconds\n\n{USAGE}"))?;
+                    refresh_secs = v
+                        .parse::<u64>()
+                        .with_context(|| format!("invalid --refresh value: {v:?}"))?
+                        .max(1);
+                }
+                other if other.starts_with('-') => bail!("unknown flag {other:?}\n\n{USAGE}"),
+                _ => {
+                    if bead.is_some() {
+                        bail!("workflow takes a single bead id\n\n{USAGE}");
+                    }
+                    bead = Some(arg);
+                }
+            }
+        }
+        if record.is_some() && bead.is_some() {
+            bail!("workflow takes either a bead id or --record, not both\n\n{USAGE}");
+        }
+        return Ok(Cli::Workflow {
+            bead,
+            record,
+            tracker,
+            worktree,
+            refresh_secs,
         });
     }
 
@@ -431,6 +509,24 @@ async fn run_tui_opencode(target: Option<PathBuf>, follow: bool, speed: f64) -> 
     tui::run(app, tail_tx, ui_rx).await
 }
 
+/// Run the workflow overview. Every source read happens behind the view's
+/// background refresh; this function only passes the scope and cadence.
+async fn run_workflow(
+    bead: Option<String>,
+    record: Option<PathBuf>,
+    tracker: Option<PathBuf>,
+    worktree: Option<PathBuf>,
+    refresh_secs: u64,
+) -> Result<()> {
+    let options = zoetrope::workflow::LoadOptions {
+        record,
+        bead,
+        tracker,
+        worktree,
+    };
+    zoetrope::workflow::run(options, std::time::Duration::from_secs(refresh_secs)).await
+}
+
 /// Resolve a `View` invocation into (session id, target, mode, feeder, speed),
 /// then spawn the tailer and run the TUI.
 ///
@@ -543,6 +639,13 @@ async fn main() -> Result<()> {
                 run_inspect(target, provider).await
             }
         }
+        Cli::Workflow {
+            bead,
+            record,
+            tracker,
+            worktree,
+            refresh_secs,
+        } => run_workflow(bead, record, tracker, worktree, refresh_secs).await,
         other => run_tui(other).await,
     }
 }
@@ -676,6 +779,56 @@ mod tests {
         }
         assert!(cli(&["inspect"]).is_err());
         assert!(cli(&["inspect", "a", "b"]).is_err());
+    }
+
+    #[test]
+    fn workflow_scope_accepts_a_bead_record_and_external_tracker() {
+        match cli(&[
+            "workflow",
+            "run-1",
+            "--tracker",
+            "/shared/beads",
+            "--worktree",
+            "/work/tree",
+        ])
+        .unwrap()
+        {
+            Cli::Workflow {
+                bead,
+                record,
+                tracker,
+                worktree,
+                refresh_secs,
+            } => {
+                assert_eq!(bead.as_deref(), Some("run-1"));
+                assert!(record.is_none());
+                assert_eq!(
+                    tracker.as_deref(),
+                    Some(std::path::Path::new("/shared/beads"))
+                );
+                assert_eq!(
+                    worktree.as_deref(),
+                    Some(std::path::Path::new("/work/tree"))
+                );
+                assert_eq!(refresh_secs, DEFAULT_WORKFLOW_REFRESH_SECS);
+            }
+            other => panic!("got {other:?}"),
+        }
+        match cli(&["workflow", "--record", "run.json", "--refresh", "9"]).unwrap() {
+            Cli::Workflow {
+                bead,
+                record,
+                refresh_secs,
+                ..
+            } => {
+                assert!(bead.is_none());
+                assert_eq!(record.as_deref(), Some(std::path::Path::new("run.json")));
+                assert_eq!(refresh_secs, 9);
+            }
+            other => panic!("got {other:?}"),
+        }
+        assert!(cli(&["workflow", "run-1", "--record", "run.json"]).is_err());
+        assert!(cli(&["workflow", "--refresh", "nope"]).is_err());
     }
 
     #[test]

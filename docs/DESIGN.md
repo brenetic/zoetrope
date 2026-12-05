@@ -111,6 +111,11 @@ src/
 │   ├── graph.rs   # incremental SessionModel → Flow projection (never rebuilds except backward seek; Sugiyama on `r`)
 │   ├── info.rs    # SessionInfo: untimed session metadata, folded off the timeline (i overlay + inspect header)
 │   └── render.rs  # the headless text view: what `inspect` prints, and what a provider's golden test compares
+├── workflow/      # native-only read-only overview: model + Beads/Herdr sources + its own list/detail view (WORKFLOW.md)
+│   ├── mod.rs     # module contract and re-exports
+│   ├── model.rs   # stages, explicit association joins, parallel-stage depths, no-workflow agent groups
+│   ├── source.rs  # read-only `bd export`, herdr-app / herdr / hc snapshots, session activity projection
+│   └── view.rs    # the workflow list/detail TUI, focus action, and open-session-graph hand-off
 ├── tailer/        # background FEEDER (pure: no pacing/seeking — the App owns the playhead)
 │   ├── mod.rs     # task entry + shared wire types (TailRequest / UiEvent); the wire carries Statements
 │   ├── live.rs    # live tailing — one poll loop per session, emits UiEvent::Batch
