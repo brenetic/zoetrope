@@ -268,26 +268,32 @@ pub(crate) fn run(command: &mut Command, timeout: Duration) -> io::Result<Output
     #[cfg(unix)]
     command.process_group(0);
     let (out_path, out) = output_file()?;
-    let (err_path, err) = output_file()?;
-    let mut child = command
-        .stdin(Stdio::null())
-        .stdout(out)
-        .stderr(err)
-        .spawn()?;
+    let (err_path, err) = match output_file() {
+        Ok(files) => files,
+        Err(e) => {
+            let _ = std::fs::remove_file(&out_path);
+            return Err(e);
+        }
+    };
+    let mut child = match command.stdin(Stdio::null()).stdout(out).stderr(err).spawn() {
+        Ok(child) => child,
+        Err(e) => return Err(discard(e, &out_path, &err_path)),
+    };
     let deadline = Instant::now() + timeout;
     let status = loop {
-        match child.try_wait()? {
+        let waited = match child.try_wait() {
+            Ok(waited) => waited,
+            Err(e) => {
+                stop(&mut child);
+                return Err(discard(e, &out_path, &err_path));
+            }
+        };
+        match waited {
             Some(status) => break status,
             None if Instant::now() < deadline => thread::sleep(Duration::from_millis(20)),
             None => {
-                #[cfg(unix)]
-                kill_group(&child);
-                // Reap even when the kill failed because the child just exited.
-                let _ = child.kill();
-                child.wait()?;
-                let _ = std::fs::remove_file(&out_path);
-                let _ = std::fs::remove_file(&err_path);
-                return Err(timed_out(timeout));
+                stop(&mut child);
+                return Err(discard(timed_out(timeout), &out_path, &err_path));
             }
         }
     };
@@ -303,6 +309,22 @@ fn timed_out(timeout: Duration) -> io::Error {
         io::ErrorKind::TimedOut,
         format!("timed out after {}s", timeout.as_secs()),
     )
+}
+
+/// Kill and reap the child, best effort: the caller already has the error
+/// that matters and nothing may outlive the call.
+fn stop(child: &mut Child) {
+    #[cfg(unix)]
+    kill_group(child);
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// Remove both output files and keep the error that ended the run.
+fn discard(error: io::Error, out: &Path, err: &Path) -> io::Error {
+    let _ = std::fs::remove_file(out);
+    let _ = std::fs::remove_file(err);
+    error
 }
 
 /// Output goes to a private temp file, never a pipe: a descendant that
@@ -955,6 +977,7 @@ fn activity_from_model(model: &SessionModel, provider: &str) -> Activity {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
 
     #[test]
     fn an_external_tracker_wins_and_the_worktree_is_the_fallback() {
@@ -1102,8 +1125,48 @@ mod tests {
         pid
     }
 
+    /// The temp files this process's `run()` calls have open right now.
+    fn output_files() -> usize {
+        let prefix = format!("zoe-{}-", std::process::id());
+        std::fs::read_dir(std::env::temp_dir())
+            .map(|dir| {
+                dir.flatten()
+                    .filter(|entry| {
+                        let name = entry.file_name();
+                        let name = name.to_string_lossy();
+                        name.starts_with(&prefix) && name.ends_with(".tmp")
+                    })
+                    .count()
+            })
+            .unwrap_or(0)
+    }
+
+    /// Serialises the tests that call the real `run()`, so none of them counts
+    /// a file another one is still using.
+    static RUN_LOCK: Mutex<()> = Mutex::new(());
+
+    fn run_lock() -> std::sync::MutexGuard<'static, ()> {
+        RUN_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    #[test]
+    fn a_failed_spawn_leaves_no_output_file() {
+        let _run = run_lock();
+        let before = output_files();
+        for _ in 0..3 {
+            let err = run(
+                &mut Command::new("zoe-no-such-binary-for-the-test"),
+                Duration::from_secs(1),
+            )
+            .unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::NotFound);
+        }
+        assert_eq!(output_files(), before, "run left its output files behind");
+    }
+
     #[test]
     fn a_hung_command_is_killed_and_reaped() {
+        let _run = run_lock();
         // Windows PowerShell takes longer to start, so it gets a longer limit.
         #[cfg(unix)]
         let timeout = Duration::from_secs(1);
@@ -1121,6 +1184,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_descendant_goes_with_an_expired_child() {
+        let _run = run_lock();
         let path = pid_file("child");
         let script = format!("sleep 30 & echo $! > '{}'; exec sleep 30", path.display());
         let mut command = Command::new("sh");
@@ -1133,6 +1197,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_retained_output_handle_does_not_extend_the_wait() {
+        let _run = run_lock();
         let mut command = Command::new("sh");
         command.args(["-c", "sleep 3 & exit 0"]);
         let started = Instant::now();
@@ -1144,6 +1209,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_hung_command_reaches_the_view_as_a_source_error() {
+        let _run = run_lock();
         let hung = |_: &mut Command, limit: Duration| {
             let mut command = Command::new("sh");
             command.args(["-c", "sleep 30"]);
