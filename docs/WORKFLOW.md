@@ -31,6 +31,46 @@ Keys: `j`/`k` move, `f` focus the explicitly associated Herdr terminal, `g`
 open the selected session graph, `r` read all sources again, `?` help, `q` quit.
 The view refreshes every five seconds, or as `--refresh` says.
 
+## Lanes layout
+
+`tab` switches between the list and a lanes layout. The list is unchanged;
+`tab` switches back.
+
+The lanes layout puts every stage of the run on one shared time axis. Each
+stage is a lane, ordered by dependency depth and then by start time. Inside a
+lane, the stage's session is drawn as one row for its main agent and one row
+for each subagent that exists at the playhead, with every tool call as a
+stretch of the lane. A call that ended well is green, a failed one is red, and
+one still running is gold with its head at the playhead. Where an agent ran
+nothing, the lane is empty. A stage with no session, such as a process, keeps
+its recorded outcome in the lane header and shows no activity.
+
+The axis is built from the events of every session the run names, merged by
+each event's own timestamp. A session that is still writing events keeps the
+axis moving: its newest events appear at the live edge.
+
+| Key | In the lanes layout |
+| --- | --- |
+| `h`, `l`, left, right | scrub back and forward along the axis |
+| `home` | go to the start of the run |
+| `end`, `L` | return to the live edge |
+| `space` | pause, or resume from the playhead |
+| `[`, `]` | step to the previous or next prompt on any session |
+| `j`, `k` | move between lanes |
+| `tab` | back to the list layout |
+
+The header line above the lanes says which instant the lanes show: `live` at
+the edge, `as of` a time when scrubbed back, or `paused` at the edge. Seeking
+backwards shows the run as it stood at that instant. An agent that had not
+started yet has no row, a tool that had not finished is still running, and the
+agent and tool counts in each lane header fall to what was true then.
+
+A stage borrows activity only through the association the list layout uses. A
+missing, stale or conflicting stage is labelled that way in its lane header
+and shows no activity.
+
+## Where the data comes from
+
 ## Where the data comes from
 
 The three sources keep their own responsibilities.
@@ -39,7 +79,7 @@ The three sources keep their own responsibilities.
 | --- | --- | --- |
 | Beads, or a workflow record | stages, dependencies, recorded outcome, findings | live terminal activity |
 | Herdr Core, Herdr app, Herdr panes | terminal identity, place, agent label, live status | proof that a stage passed |
-| Zoetrope session readers | session status, latest prompt, latest tool | workflow membership |
+| Zoetrope session readers | session status, latest prompt, latest tool, session events for the lanes | workflow membership |
 
 A running terminal is live activity, not an outcome. A stage passes because the
 workflow record or Beads says so. The detail pane shows `outcome`, `activity`,
@@ -205,3 +245,5 @@ returns to the workflow overview and resumes its refresh.
   input.
 - Live refresh re-reads the named sessions. On a large run this is more work
   than a persistent cache would be; `--refresh` trades freshness for cost.
+- The lanes layout reduces transcript text further than the list: a lane shows
+  an agent's description, tool states and times, and nothing else.
