@@ -23,8 +23,10 @@ use chrono::Utc;
 use serde_json::Value;
 
 use crate::opencode::db::{self as opencode_db, OpencodeDb};
-use crate::provider::{self, Provider, ReadMode, Target};
+use crate::provider::{self, Provider, Target};
 use crate::state::session::{self, SessionModel};
+use crate::tailer::build_replay;
+use crate::workflow::lanes::SessionEvents;
 use crate::workflow::model::*;
 
 #[derive(Debug, Clone, Default)]
@@ -48,6 +50,7 @@ pub fn load(options: &LoadOptions) -> Overview {
 
     if let Some(record) = record {
         let mut activities = BTreeMap::new();
+        let mut events = BTreeMap::new();
         let mut seen = BTreeSet::new();
         for stage in &record.stages {
             // A record may name only the terminal; its explicit label in Herdr
@@ -68,16 +71,18 @@ pub fn load(options: &LoadOptions) -> Overview {
             if let Some(session) = session
                 && seen.insert(session.clone())
             {
-                match load_activity(&session, stage.provider.as_deref()) {
-                    Ok(activity) => {
-                        activities.insert(session, activity);
-                    }
-                    Err(e) => errors.push(format!("session {session}: {e}")),
-                }
+                read_session(
+                    &session,
+                    stage.provider.as_deref(),
+                    &mut activities,
+                    &mut events,
+                    &mut errors,
+                );
             }
         }
         sources.push(session_source(&activities, record.stages.len()));
         let mut out = from_record(&record, &terminals, &activities, sources, errors);
+        out.events = events;
         if let Some(tracker) = &options.tracker {
             out.tracker = Some(tracker.display().to_string());
         }
@@ -116,6 +121,7 @@ pub fn load(options: &LoadOptions) -> Overview {
                 match provisional {
                     Ok(provisional) => {
                         let mut activities = BTreeMap::new();
+                        let mut events = BTreeMap::new();
                         let mut seen = BTreeSet::new();
                         for stage in &provisional.stages {
                             let ids = [
@@ -128,17 +134,18 @@ pub fn load(options: &LoadOptions) -> Overview {
                             ];
                             for id in ids.into_iter().flatten() {
                                 if seen.insert(id.to_string()) {
-                                    match load_activity(id, stage.provider.as_deref()) {
-                                        Ok(activity) => {
-                                            activities.insert(id.to_string(), activity);
-                                        }
-                                        Err(e) => errors.push(format!("session {id}: {e}")),
-                                    }
+                                    read_session(
+                                        id,
+                                        stage.provider.as_deref(),
+                                        &mut activities,
+                                        &mut events,
+                                        &mut errors,
+                                    );
                                 }
                             }
                         }
                         sources.push(session_source(&activities, provisional.stages.len()));
-                        match from_beads(
+                        let mut out = match from_beads(
                             root,
                             &issues,
                             &terminals,
@@ -156,7 +163,9 @@ pub fn load(options: &LoadOptions) -> Overview {
                                 out.errors.push(e);
                                 out
                             }
-                        }
+                        };
+                        out.events = events;
+                        out
                     }
                     Err(e) => {
                         let mut out = agent_overview(&terminals, sources, errors);
@@ -901,9 +910,18 @@ fn session_source(activities: &BTreeMap<String, Activity>, stages: usize) -> Sou
     }
 }
 
-/// Load one session and reduce it to its latest prompt, status and tool. This is
-/// the only place the workflow view reads a transcript.
+/// Load one session and reduce it to its latest prompt, status and tool.
 pub fn load_activity(session_id: &str, provider_hint: Option<&str>) -> Result<Activity> {
+    let events = load_session(session_id, provider_hint)?;
+    Ok(activity_from_model(
+        &events.whole_at(Some(Utc::now())),
+        &events.provider,
+    ))
+}
+
+/// Load one session as the dated, ordered event stream the session graph
+/// replays. This is the only place the workflow view reads a transcript.
+pub fn load_session(session_id: &str, provider_hint: Option<&str>) -> Result<SessionEvents> {
     if provider_hint.is_some_and(|p| p.eq_ignore_ascii_case("opencode"))
         || session_id.starts_with("ses_")
     {
@@ -912,39 +930,45 @@ pub fn load_activity(session_id: &str, provider_hint: Option<&str>) -> Result<Ac
             .filter(|p| p.is_file())
             .context("no opencode.db found in the default data dir")?;
         let db = OpencodeDb::open(&db_path)?;
-        let model = crate::opencode::build_model(&db, session_id)?
+        let (items, _info) = crate::opencode::load_replay(&db, session_id)?
             .with_context(|| format!("opencode session not found: {session_id}"))?;
-        return Ok(activity_from_model(&model, "opencode"));
+        return Ok(SessionEvents::new(
+            session_id.to_string(),
+            "opencode".to_string(),
+            items,
+        ));
     }
 
     let only = provider_hint.and_then(Provider::parse);
     let session = provider::open(&Target::Id(session_id.to_string()), only)
         .map_err(|e| anyhow::anyhow!(e.to_string()))?;
-    let mut model = SessionModel::new(session.id.clone());
-    for file in session.every_file() {
-        let text = std::fs::read_to_string(&file.path)
-            .with_context(|| format!("reading {}", file.path.display()))?;
-        match file.read {
-            ReadMode::Tail => {
-                let mut stream = session.provider.stream_for(file);
-                for statement in text.lines().filter_map(|line| stream.push(line)) {
-                    for fact in &statement.facts {
-                        model.apply_fact(fact);
-                    }
-                }
-            }
-            ReadMode::Whole => {
-                if let Some(statement) = session.provider.sidecar(file, &text) {
-                    for fact in &statement.facts {
-                        model.apply_fact(fact);
-                    }
-                }
-            }
+    let (items, _info, _seed) = build_replay(&session);
+    Ok(SessionEvents::new(
+        session_id.to_string(),
+        session.provider.name().to_string(),
+        items,
+    ))
+}
+
+/// Read one named session once: its activity goes to the list layout and its
+/// events to the lanes layout. A session that cannot be read is a source error.
+fn read_session(
+    id: &str,
+    provider_hint: Option<&str>,
+    activities: &mut BTreeMap<String, Activity>,
+    events: &mut BTreeMap<String, SessionEvents>,
+    errors: &mut Vec<String>,
+) {
+    match load_session(id, provider_hint) {
+        Ok(loaded) => {
+            activities.insert(
+                id.to_string(),
+                activity_from_model(&loaded.whole_at(Some(Utc::now())), &loaded.provider),
+            );
+            events.insert(id.to_string(), loaded);
         }
+        Err(e) => errors.push(format!("session {id}: {e}")),
     }
-    model.recompute_group_status();
-    model.recompute_liveness(Some(Utc::now()));
-    Ok(activity_from_model(&model, session.provider.name()))
 }
 
 fn activity_from_model(model: &SessionModel, provider: &str) -> Activity {
