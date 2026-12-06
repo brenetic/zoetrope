@@ -12,10 +12,9 @@ mod lanes;
 mod model;
 mod source;
 mod view;
-
 pub use model::{
-    Activity, AgentGroup, AssociationState, BeadDep, BeadIssue, Overview, OverviewMode,
-    RecordStage, RunScope, SourceNote, SourceState, Stage, StageSource, TerminalObs,
+    Activity, AgentActivity, AgentGroup, AssociationState, BeadDep, BeadIssue, Overview,
+    OverviewMode, RecordStage, RunScope, SourceNote, SourceState, Stage, StageSource, TerminalObs,
     TerminalSource, WorkflowRecord,
 };
 pub use source::{LoadOptions, load as load_overview, load_activity, parse_bd_export};
