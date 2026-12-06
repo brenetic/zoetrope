@@ -8,6 +8,7 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use unicode_width::UnicodeWidthStr;
 
 use anyhow::{Context, Result};
 use crossterm::event::{Event, EventStream, KeyCode, KeyEventKind, KeyModifiers};
@@ -728,21 +729,49 @@ impl View {
                         .as_ref()
                         .and_then(|a| a.state.as_deref())
                         .unwrap_or("-");
-                    let text = format!(
+                    let mut text = format!(
                         "{indent}{glyph} {}  [{}]  {assigned}  {activity}",
                         stage.name,
                         stage.status.as_deref().unwrap_or("unknown")
                     );
+                    let signals = stage_signals(stage);
+                    if !signals.is_empty() {
+                        text.push_str("  ");
+                        text.push_str(&signals);
+                    }
+                    let bold = if selected {
+                        Modifier::BOLD
+                    } else {
+                        Modifier::empty()
+                    };
+                    let style = if selected {
+                        Style::default().fg(GOLD).add_modifier(bold)
+                    } else {
+                        Style::default().fg(colour)
+                    };
+                    // The deadline ends the row in its own span. Its width is
+                    // measured first, so a passed one is marked in red and
+                    // never cut; the body loses the room instead.
+                    let deadline = stage.deadline_in(chrono::Utc::now()).map(|d| {
+                        let (word, mark) = match d {
+                            Deadline::Due(left) => (format!("due in {left}"), colour),
+                            Deadline::Passed(ago) => (format!("overdue {ago}"), RED),
+                        };
+                        (format!("  {word}"), mark)
+                    });
+                    let room = self
+                        .list_width()
+                        .saturating_sub(deadline.as_ref().map_or(0, |d| d.0.width()));
+                    let mut spans = vec![Span::styled(truncate(&text, room), style)];
+                    if let Some((text, mark)) = deadline {
+                        spans.push(Span::styled(
+                            text,
+                            Style::default().fg(mark).add_modifier(bold),
+                        ));
+                    }
                     out.push(Entry {
                         key: Some(key),
-                        line: Line::from(Span::styled(
-                            truncate(&text, self.list_width()),
-                            if selected {
-                                Style::default().fg(GOLD).add_modifier(Modifier::BOLD)
-                            } else {
-                                Style::default().fg(colour)
-                            },
-                        )),
+                        line: Line::from(spans),
                     });
                     if self.tree_open
                         && let Some(activity) = &stage.activity
@@ -871,6 +900,13 @@ impl View {
             ),
             row("assigned", stage.assigned().unwrap_or("not recorded")),
         ];
+        if let Some(deadline) = stage.deadline_in(chrono::Utc::now()) {
+            let (text, colour) = match deadline {
+                Deadline::Due(left) => (format!("in {left}"), TEXT),
+                Deadline::Passed(ago) => (format!("passed {ago} ago"), RED),
+            };
+            out.push(row_in("deadline", &text, colour));
+        }
         if stage.process.is_some() {
             out.push(row("kind", "process, not an agent session"));
         }
@@ -958,6 +994,17 @@ impl View {
         }
         if !stage.depends_on.is_empty() {
             out.push(row("depends on", &stage.depends_on.join(", ")));
+        }
+        if !stage.waiting_on.is_empty() {
+            let names: Vec<String> = stage
+                .waiting_on
+                .iter()
+                .map(|(id, status)| match status {
+                    Some(status) => format!("{id} ({status})"),
+                    None => id.clone(),
+                })
+                .collect();
+            out.push(row("waiting on", &names.join(", ")));
         }
         if let Some(reference) = &stage.reference {
             out.push(row("reference", reference));
@@ -1282,9 +1329,14 @@ fn heading(text: &str) -> Line<'static> {
 }
 
 fn row(label: &str, value: &str) -> Line<'static> {
+    row_in(label, value, TEXT)
+}
+
+/// A labelled value in the colour its meaning calls for.
+fn row_in(label: &str, value: &str, colour: Color) -> Line<'static> {
     Line::from(vec![
         Span::styled(format!(" {label:<16}"), Style::default().fg(MUTED)),
-        Span::styled(value.to_string(), Style::default().fg(TEXT)),
+        Span::styled(value.to_string(), Style::default().fg(colour)),
     ])
 }
 
@@ -1434,6 +1486,28 @@ fn agent_line(
     }
     spans.push(Span::styled(run, Style::default().fg(current.1)));
     Line::from(spans)
+}
+
+/// What the row shows after the activity: the findings and blockers the run
+/// recorded, and the dependencies still waited on. Nothing recorded, no count.
+fn stage_signals(stage: &Stage) -> String {
+    let mut parts = Vec::new();
+    for (count, thing) in [
+        (stage.findings.len(), "finding"),
+        (stage.blockers.len(), "blocker"),
+    ] {
+        if count > 0 {
+            parts.push(format!(
+                "{count} {thing}{}",
+                if count == 1 { "" } else { "s" }
+            ));
+        }
+    }
+    if !stage.waiting_on.is_empty() {
+        let ids: Vec<&str> = stage.waiting_on.iter().map(|w| w.0.as_str()).collect();
+        parts.push(format!("waiting on {}", ids.join(", ")));
+    }
+    parts.join("  ")
 }
 
 fn age(ts: chrono::DateTime<chrono::Utc>) -> String {
@@ -1856,9 +1930,8 @@ mod tests {
         }
     }
 
-    fn tree_view(depth: usize, agents: Vec<AgentActivity>) -> View {
-        let mut overview = Overview::empty(OverviewMode::Workflow, "test");
-        overview.stages.push(Stage {
+    fn stage(activity: Option<Activity>) -> Stage {
+        Stage {
             id: "build".into(),
             name: "Build".into(),
             status: Some("open".into()),
@@ -1876,15 +1949,28 @@ mod tests {
             reference: None,
             elapsed: None,
             started_at: None,
+            deadline: None,
+            waiting_on: Vec::new(),
             association: Association::default(),
-            activity: Some(Activity {
-                agents,
-                ..Default::default()
-            }),
+            activity,
             source: StageSource::Record,
-            depth,
-        });
+            depth: 0,
+        }
+    }
+
+    fn stage_view(stage: Stage) -> View {
+        let mut overview = Overview::empty(OverviewMode::Workflow, "test");
+        overview.stages.push(stage);
         View::new(overview)
+    }
+
+    fn tree_view(depth: usize, agents: Vec<AgentActivity>) -> View {
+        let mut view = stage_view(stage(Some(Activity {
+            agents,
+            ..Default::default()
+        })));
+        view.overview.stages[0].depth = depth;
+        view
     }
 
     /// Every list row with the key that selects it, or `None` for a sub-row.
@@ -2060,5 +2146,78 @@ mod tests {
         // One error and the blank line after it scroll before the stage.
         view.overview.errors = vec!["session a: unreadable".to_string()];
         assert_eq!(view.detail_window(20), (3, 18));
+    }
+
+    #[test]
+    fn a_row_counts_what_the_run_recorded_and_names_what_it_waits_on() {
+        let mut stage = stage(None);
+        stage.findings = vec!["one".into(), "two".into()];
+        stage.blockers = vec!["three".into()];
+        stage.waiting_on = vec![("review".into(), Some("open".into()))];
+        let (_, row) = rows(&stage_view(stage)).remove(0);
+        assert!(
+            row.ends_with("  -  -  2 findings  1 blocker  waiting on review"),
+            "{row}"
+        );
+    }
+
+    #[test]
+    fn a_stage_with_nothing_recorded_shows_no_count() {
+        let (_, row) = rows(&stage_view(stage(None))).remove(0);
+        for word in ["finding", "blocker", "waiting", "due", "overdue"] {
+            assert!(!row.contains(word), "{row}");
+        }
+    }
+
+    #[test]
+    fn a_passed_deadline_is_marked_in_red_and_one_still_ahead_is_not() {
+        let mut passed = stage(None);
+        passed.deadline = Some(chrono::Utc::now() - chrono::Duration::hours(2));
+        let line = stage_view(passed).entries().remove(0).line;
+        let mark = line.spans.last().unwrap();
+        assert!(mark.content.contains("overdue"), "{}", text(&line));
+        assert_eq!(mark.style.fg, Some(RED));
+
+        let mut ahead = stage(None);
+        ahead.deadline = Some(chrono::Utc::now() + chrono::Duration::hours(2));
+        let line = stage_view(ahead).entries().remove(0).line;
+        let mark = line.spans.last().unwrap();
+        assert!(mark.content.contains("due in"), "{}", text(&line));
+        assert_eq!(mark.style.fg, Some(TEXT));
+    }
+
+    #[test]
+    fn the_detail_names_the_deadline_and_each_dependency_waited_on() {
+        let mut stage = stage(None);
+        stage.deadline = Some(chrono::Utc::now() - chrono::Duration::hours(1));
+        stage.waiting_on = vec![
+            ("review".into(), Some("open".into())),
+            ("gone".into(), None),
+        ];
+        let (lines, _) = stage_view(stage).stage_detail(0, usize::MAX);
+        let detail: Vec<String> = lines.iter().map(text).collect();
+        assert!(
+            detail
+                .iter()
+                .any(|l| l.contains("deadline") && l.contains("passed")),
+            "{detail:?}"
+        );
+        assert!(
+            detail.iter().any(|l| l.contains("waiting on")
+                && l.contains("review (open)")
+                && l.ends_with("gone")),
+            "{detail:?}"
+        );
+    }
+
+    #[test]
+    fn the_row_keeps_outcome_and_live_activity_apart() {
+        let mut stage = stage(Some(Activity {
+            state: Some("running".into()),
+            ..Default::default()
+        }));
+        stage.status = Some("closed".into());
+        let (_, row) = rows(&stage_view(stage)).remove(0);
+        assert!(row.starts_with("✓ Build  [closed]  -  running"), "{row}");
     }
 }

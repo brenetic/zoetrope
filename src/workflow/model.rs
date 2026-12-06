@@ -127,6 +127,8 @@ pub struct RecordStage {
     pub started_at: Option<String>,
     #[serde(default)]
     pub ended_at: Option<String>,
+    #[serde(default, deserialize_with = "deadline_text")]
+    pub deadline: Option<String>,
 }
 
 /// One issue from `bd export`. Unknown fields are ignored so a forward-compatible
@@ -170,6 +172,15 @@ impl BeadIssue {
     pub fn outcome(&self) -> Option<&str> {
         self.status.as_deref()
     }
+}
+
+/// A recorded deadline seen from a moment: still ahead, or already passed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Deadline {
+    /// The time left before it.
+    Due(String),
+    /// How long ago it passed.
+    Passed(String),
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -355,6 +366,11 @@ pub struct Stage {
     pub elapsed: Option<String>,
     /// When the record or tracker says the stage started.
     pub started_at: Option<DateTime<Utc>>,
+    /// When a review of the stage is due, as the record or Beads states it.
+    pub deadline: Option<DateTime<Utc>>,
+    /// The dependencies the stage is still waiting on: each id and its
+    /// recorded status. Only the blocking dependencies already on the stage.
+    pub waiting_on: Vec<(String, Option<String>)>,
     pub association: Association,
     pub activity: Option<Activity>,
     pub source: StageSource,
@@ -390,6 +406,18 @@ impl Stage {
     }
 }
 
+impl Stage {
+    /// The deadline as it stands at `now`. `None` when none is recorded.
+    pub fn deadline_in(&self, now: DateTime<Utc>) -> Option<Deadline> {
+        let left = (self.deadline? - now).num_seconds();
+        Some(if left > 0 {
+            Deadline::Due(format_elapsed(left))
+        } else {
+            Deadline::Passed(format_elapsed(-left))
+        })
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct AgentGroup {
     pub place: String,
@@ -410,7 +438,10 @@ pub fn from_record(
         .iter()
         .map(|s| {
             let status = s.status.clone();
-            let (started, ended) = (parse_ts(&s.started_at), parse_ts(&s.ended_at));
+            let (started, ended) = (
+                parse_time(s.started_at.as_deref()),
+                parse_time(s.ended_at.as_deref()),
+            );
             let elapsed = elapsed_between(
                 started,
                 ended.or_else(|| {
@@ -442,6 +473,8 @@ pub fn from_record(
                 reference: s.reference.clone(),
                 elapsed,
                 started_at: started,
+                deadline: parse_time(s.deadline.as_deref()),
+                waiting_on: Vec::new(),
                 association: Association::default(),
                 activity: None,
                 source: StageSource::Record,
@@ -451,6 +484,7 @@ pub fn from_record(
         .collect();
 
     attach_associations(&mut stages, terminals, activities);
+    compute_waiting_on(&mut stages);
     compute_depths(&mut stages);
 
     Overview {
@@ -522,8 +556,8 @@ pub fn from_beads(
             ),
         };
 
-        let start = parse_ts(&issue.created_at);
-        let end = parse_ts(&issue.closed_at).or_else(|| {
+        let start = parse_time(issue.created_at.as_deref());
+        let end = parse_time(issue.closed_at.as_deref()).or_else(|| {
             matches!(
                 issue
                     .status
@@ -581,6 +615,8 @@ pub fn from_beads(
             reference: issue.external_ref.clone(),
             elapsed,
             started_at: start,
+            deadline: parse_time(issue.meta("deadline")),
+            waiting_on: Vec::new(),
             association: Association::default(),
             activity: None,
             source: StageSource::Beads,
@@ -588,28 +624,8 @@ pub fn from_beads(
         });
     }
 
-    for stage in &mut stages {
-        let waiting: Vec<String> = stage
-            .depends_on
-            .iter()
-            .filter_map(|id| by_id.get(id.as_str()))
-            .filter(|dep| !is_closed(dep.status.as_deref()))
-            .map(|dep| {
-                format!(
-                    "{} ({})",
-                    dep.id,
-                    dep.status.as_deref().unwrap_or("unknown")
-                )
-            })
-            .collect();
-        for w in waiting {
-            if !stage.blockers.iter().any(|b| b.contains(&w)) {
-                stage.blockers.push(format!("waiting on {w}"));
-            }
-        }
-    }
-
     attach_associations(&mut stages, terminals, activities);
+    compute_waiting_on(&mut stages);
     compute_depths(&mut stages);
 
     Ok(Overview {
@@ -953,10 +969,41 @@ fn is_closed(status: Option<&str>) -> bool {
     })
 }
 
-fn parse_ts(value: &Option<String>) -> Option<DateTime<Utc>> {
+/// Name what each stage is still waiting on: its own blocking dependencies
+/// that are not closed. Nothing else is read as a blocker, and a stage that is
+/// itself finished waits on nothing.
+fn compute_waiting_on(stages: &mut [Stage]) {
+    let statuses: BTreeMap<&str, Option<&str>> = stages
+        .iter()
+        .map(|s| (s.id.as_str(), s.status.as_deref()))
+        .collect();
+    let waiting: Vec<Vec<(String, Option<String>)>> = stages
+        .iter()
+        .map(|stage| {
+            let mut waiting: Vec<(String, Option<String>)> = Vec::new();
+            if stage.is_terminal() {
+                return waiting;
+            }
+            for id in &stage.depends_on {
+                let status = statuses.get(id.as_str()).copied().flatten();
+                if is_closed(status) || waiting.iter().any(|w| &w.0 == id) {
+                    continue;
+                }
+                waiting.push((id.clone(), status.map(str::to_string)));
+            }
+            waiting
+        })
+        .collect();
+    for (stage, waiting) in stages.iter_mut().zip(waiting) {
+        stage.waiting_on = waiting;
+    }
+}
+
+/// Start, end and deadline times are RFC 3339, as Beads and the record write
+/// them. Anything else is left unread, never guessed.
+fn parse_time(value: Option<&str>) -> Option<DateTime<Utc>> {
     value
-        .as_deref()
-        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+        .and_then(|v| DateTime::parse_from_rfc3339(v).ok())
         .map(|t| t.with_timezone(&Utc))
 }
 
@@ -1084,6 +1131,18 @@ where
             "expected a string or list, got {other}"
         ))),
     }
+}
+
+/// A record's `deadline` is text. A value of another kind is left unread
+/// rather than failing the whole record.
+fn deadline_text<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(match serde_json::Value::deserialize(deserializer)? {
+        serde_json::Value::String(s) => Some(s),
+        _ => None,
+    })
 }
 
 /// Beads writes metadata as an object, or as a string that spells one. Values
@@ -1354,7 +1413,17 @@ mod tests {
         assert!(!out.stages.iter().any(|s| s.id == "unrelated"));
         let verify = out.stages.iter().find(|s| s.id == "verify").unwrap();
         assert_eq!(verify.depends_on.len(), 2);
-        assert!(verify.blockers.iter().any(|b| b.contains("review-a")));
+        // Waiting on an open dependency is named on its own; the closed one is
+        // not waited on, and neither is a blocker the run recorded.
+        assert_eq!(
+            verify
+                .waiting_on
+                .iter()
+                .map(|w| w.0.as_str())
+                .collect::<Vec<_>>(),
+            ["review-a", "review-b"]
+        );
+        assert!(verify.blockers.is_empty());
         assert_eq!(
             out.stages
                 .iter()
@@ -1548,6 +1617,121 @@ mod tests {
             stage.activity.as_ref().unwrap().state.as_deref(),
             Some("done")
         );
+    }
+
+    #[test]
+    fn a_deadline_is_read_from_both_sources_and_a_malformed_one_is_left_unread() {
+        let record: WorkflowRecord = serde_json::from_str(
+            r#"{"stages": [
+                {"id": "a", "deadline": "2026-12-06T10:00:00Z"},
+                {"id": "b", "deadline": "soon"},
+                {"id": "c", "deadline": 1765000000},
+                {"id": "d"}
+            ]}"#,
+        )
+        .unwrap();
+        let out = from_record(&record, &[], &BTreeMap::new(), Vec::new(), Vec::new());
+        let deadlines: Vec<_> = out.stages.iter().map(|s| s.deadline).collect();
+        let read = DateTime::parse_from_rfc3339("2026-12-06T10:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        assert_eq!(deadlines[0], Some(read));
+        assert_eq!(&deadlines[1..], &[None, None, None]);
+
+        for (value, read) in [("2026-12-06T10:00:00Z", true), ("soon", false), ("", false)] {
+            let mut issue = BeadIssue {
+                id: "s".into(),
+                title: "s".into(),
+                ..Default::default()
+            };
+            issue.metadata.insert("deadline".into(), value.into());
+            let out = from_beads(
+                "s",
+                &[issue],
+                &[],
+                &BTreeMap::new(),
+                RunScope::default(),
+                Vec::new(),
+                Vec::new(),
+            )
+            .unwrap();
+            assert_eq!(out.stages[0].deadline.is_some(), read, "{value:?}");
+        }
+    }
+
+    #[test]
+    fn the_deadline_says_how_long_is_left_or_that_it_has_passed() {
+        let now = DateTime::parse_from_rfc3339("2026-12-06T10:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let stage = |deadline: Option<&str>| {
+            let mut stage = record_stage("a", &[]);
+            stage.deadline = deadline.map(str::to_string);
+            from_record(
+                &WorkflowRecord {
+                    stages: vec![stage],
+                    ..Default::default()
+                },
+                &[],
+                &BTreeMap::new(),
+                Vec::new(),
+                Vec::new(),
+            )
+            .stages
+            .remove(0)
+        };
+        assert_eq!(
+            stage(Some("2026-12-06T10:01:30Z")).deadline_in(now),
+            Some(Deadline::Due("1m 30s".into()))
+        );
+        assert_eq!(
+            stage(Some("2026-12-06T09:59:30Z")).deadline_in(now),
+            Some(Deadline::Passed("30s".into()))
+        );
+        assert_eq!(
+            stage(Some("2026-12-06T10:00:00Z")).deadline_in(now),
+            Some(Deadline::Passed("0s".into()))
+        );
+        assert_eq!(stage(None).deadline_in(now), None);
+    }
+
+    #[test]
+    fn a_finished_stage_waits_on_nothing_however_its_dependencies_stand() {
+        let mut review = record_stage("review", &["implement", "later", "later", "missing"]);
+        review.status = Some("open".into());
+        let mut implement = record_stage("implement", &["later"]);
+        implement.status = Some("closed".into());
+        let mut later = record_stage("later", &[]);
+        later.status = Some("in_progress".into());
+        let out = from_record(
+            &WorkflowRecord {
+                stages: vec![review, implement, later],
+                ..Default::default()
+            },
+            &[],
+            &BTreeMap::new(),
+            Vec::new(),
+            Vec::new(),
+        );
+        // An open and a missing dependency are waited on, the open one once; a
+        // closed one is not. No stage gains a blocker from waiting.
+        let waiting = |id: &str| {
+            out.stages
+                .iter()
+                .find(|s| s.id == id)
+                .unwrap()
+                .waiting_on
+                .clone()
+        };
+        assert_eq!(
+            waiting("review"),
+            [
+                ("later".to_string(), Some("in_progress".to_string())),
+                ("missing".to_string(), None)
+            ]
+        );
+        assert!(waiting("implement").is_empty());
+        assert!(out.stages.iter().all(|s| s.blockers.is_empty()));
     }
 
     #[test]
