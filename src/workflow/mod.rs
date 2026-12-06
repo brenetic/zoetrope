@@ -13,7 +13,7 @@ mod model;
 mod source;
 mod view;
 pub use model::{
-    Activity, AgentActivity, AgentGroup, AssociationState, BeadDep, BeadIssue, Overview,
+    Activity, AgentActivity, AgentGroup, AssociationState, BeadDep, BeadIssue, Deadline, Overview,
     OverviewMode, RecordStage, RunScope, SourceNote, SourceState, Stage, StageSource, TerminalObs,
     TerminalSource, WorkflowRecord,
 };
