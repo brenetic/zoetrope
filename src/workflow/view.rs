@@ -36,6 +36,10 @@ const RED: Color = Color::Red;
 const MUTED: Color = Color::Gray;
 const TEXT: Color = Color::White;
 
+/// Agent rows shown under one stage in the list. The rest are counted on one
+/// row; the detail pane holds the whole tree.
+const TREE_ROWS: usize = 6;
+
 pub async fn run(options: LoadOptions, refresh: Duration) -> Result<()> {
     let initial = tokio::task::spawn_blocking({
         let options = options.clone();
@@ -198,6 +202,8 @@ struct View {
     detail_scroll: u16,
     layout: ViewLayout,
     lanes: lanes::Lanes,
+    /// Whether the list shows the agent rows under each stage.
+    tree_open: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -226,6 +232,7 @@ impl View {
             detail_scroll: 0,
             layout: ViewLayout::List,
             lanes: lanes::Lanes::default(),
+            tree_open: true,
         }
     }
 
@@ -352,6 +359,10 @@ impl View {
             }
             KeyCode::Char('K') => {
                 self.detail_scroll = self.detail_scroll.saturating_sub(3);
+                Action::None
+            }
+            KeyCode::Char('t') | KeyCode::Char('T') => {
+                self.tree_open = !self.tree_open;
                 Action::None
             }
             KeyCode::Char('r') | KeyCode::Char('R') => Action::Refresh,
@@ -700,7 +711,7 @@ impl View {
         match self.overview.mode {
             OverviewMode::Workflow => {
                 if self.overview.stages.is_empty() {
-                    out.push(Entry::plain(" no stages in this workflow record"));
+                    out.push(Entry::plain(" no stages in this workflow record", MUTED));
                 }
                 for stage in &self.overview.stages {
                     let key = stage_key(stage);
@@ -729,14 +740,32 @@ impl View {
                             },
                         )),
                     });
+                    if self.tree_open
+                        && let Some(activity) = &stage.activity
+                    {
+                        let tree = activity.agent_tree();
+                        for (agent, depth) in tree.iter().take(TREE_ROWS) {
+                            let (_, colour) = agent_mark(agent.status);
+                            out.push(Entry::under(stage.depth + depth + 1, agent, colour));
+                        }
+                        if let Some(hidden) = tree.len().checked_sub(TREE_ROWS).filter(|n| *n > 0) {
+                            out.push(Entry::plain(
+                                &format!(
+                                    "{}… {hidden} more agent(s) in the detail pane",
+                                    "  ".repeat(stage.depth + 1)
+                                ),
+                                MUTED,
+                            ));
+                        }
+                    }
                 }
             }
             OverviewMode::Agents => {
                 if self.overview.groups.is_empty() {
-                    out.push(Entry::plain(" no Herdr terminals found"));
+                    out.push(Entry::plain(" no Herdr terminals found", MUTED));
                 }
                 for group in &self.overview.groups {
-                    out.push(Entry::plain(&format!(" {} ", group.place)));
+                    out.push(Entry::plain(&format!(" {} ", group.place), MUTED));
                     for terminal in &group.terminals {
                         let key = terminal_key(terminal);
                         let selected = self.selected.as_deref() == Some(key.as_str());
@@ -882,6 +911,21 @@ impl View {
             if let Some(ts) = activity.updated_at {
                 out.push(row("last activity", &age(ts)));
             }
+            if !activity.agents.is_empty() {
+                out.push(section("agents"));
+                for (agent, depth) in activity.agent_tree() {
+                    let (glyph, colour) = agent_mark(agent.status);
+                    let label = format!(
+                        " {}{glyph} {:<14}  ",
+                        "  ".repeat(depth),
+                        truncate(agent_name(agent), 28)
+                    );
+                    out.push(Line::from(vec![
+                        Span::styled(label, Style::default().fg(colour)),
+                        Span::styled(agent_facts(agent), Style::default().fg(TEXT)),
+                    ]));
+                }
+            }
         } else if stage.association.state == AssociationState::Linked {
             out.push(row("activity", "no activity read from the session"));
         }
@@ -980,7 +1024,7 @@ impl View {
                 " tab list · h/l or arrows scrub · space pause · [ ] prompt era · end live · j/k lane · f focus · g graph · r refresh · ? help · q quit "
                     .to_string()
             } else {
-                " j/k move · tab lanes · f focus terminal · g open session graph · r refresh · ? help · q quit "
+                " j/k move · tab lanes · t agent rows · f focus terminal · g open session graph · r refresh · ? help · q quit "
                     .to_string()
             }
         });
@@ -1033,6 +1077,10 @@ impl View {
                 Style::default().fg(TEXT),
             )),
             Line::from(Span::styled(
+                " t          show or hide each stage's agent rows",
+                Style::default().fg(TEXT),
+            )),
+            Line::from(Span::styled(
                 " r          read all sources again now",
                 Style::default().fg(TEXT),
             )),
@@ -1075,11 +1123,26 @@ struct Entry {
 }
 
 impl Entry {
-    fn plain(text: &str) -> Self {
+    fn plain(text: &str, colour: Color) -> Self {
         Entry {
             key: None,
-            line: Line::from(Span::styled(text.to_string(), Style::default().fg(MUTED))),
+            line: Line::from(Span::styled(text.to_string(), Style::default().fg(colour))),
         }
+    }
+
+    /// One agent of a stage's tree, indented once per level below the stage.
+    fn under(level: usize, agent: &AgentActivity, colour: Color) -> Self {
+        let (glyph, _) = agent_mark(agent.status);
+        let mut fields = vec![
+            truncate(agent_name(agent), 32),
+            agent.status.to_string(),
+            agent_tools(agent),
+        ];
+        if agent.last_activity.is_some() {
+            fields.push(format!("silent {}", silence(agent)));
+        }
+        let text = format!("{}{glyph} {}", "  ".repeat(level), fields.join("  "));
+        Entry::plain(&text, colour)
     }
 }
 
@@ -1118,6 +1181,62 @@ fn outcome_mark(status: Option<&str>) -> (&'static str, Color) {
         Some(_) => ("·", TEXT),
         None => ("·", MUTED),
     }
+}
+
+/// The status glyph and colour of an agent, from its status word.
+fn agent_mark(status: &str) -> (char, Color) {
+    match status {
+        "active" | "running" => ('●', GREEN),
+        "idle" => ('◌', MUTED),
+        "done" => ('✓', TEXT),
+        "failed" => ('✗', RED),
+        "stopped" => ('■', MUTED),
+        _ => ('?', MUTED),
+    }
+}
+
+/// What to call an agent: its task, else its type, else its kind.
+fn agent_name(agent: &AgentActivity) -> &str {
+    agent
+        .description
+        .as_deref()
+        .or(agent.agent_type.as_deref())
+        .unwrap_or(agent.kind)
+}
+
+fn agent_tools(agent: &AgentActivity) -> String {
+    match (&agent.tool, agent.tool_state) {
+        (Some(tool), Some(state)) => format!("{tool} ({state}) ×{}", agent.tool_count),
+        _ => "no tools".to_string(),
+    }
+}
+
+/// How long the agent has gone without a record of its own.
+fn silence(agent: &AgentActivity) -> String {
+    let secs = agent
+        .last_activity
+        .map_or(0, |ts| (chrono::Utc::now() - ts).num_seconds().max(0));
+    format_elapsed(secs)
+}
+
+fn agent_facts(agent: &AgentActivity) -> String {
+    let mut facts = vec![agent.status.to_string()];
+    if let Some(agent_type) = &agent.agent_type
+        && agent_type != agent_name(agent)
+    {
+        facts.push(agent_type.clone());
+    }
+    if let Some(model) = &agent.model {
+        facts.push(model.clone());
+    }
+    facts.push(agent_tools(agent));
+    if agent.output_tokens > 0 {
+        facts.push(format!("{} output tokens", agent.output_tokens));
+    }
+    if agent.last_activity.is_some() {
+        facts.push(format!("silent {}", silence(agent)));
+    }
+    facts.join(" · ")
 }
 
 fn source_word(note: &SourceNote) -> String {
@@ -1688,5 +1807,126 @@ mod tests {
         view.toggle_layout();
         view.handle(key(KeyCode::Char('k')));
         assert_eq!(view.selected.as_deref(), Some("stage:late"));
+    }
+
+
+    fn text(line: &Line<'static>) -> String {
+        line.spans.iter().map(|s| s.content.as_ref()).collect()
+    }
+
+    fn agent(id: &str, parent: Option<&str>, status: &'static str) -> AgentActivity {
+        AgentActivity {
+            id: id.to_string(),
+            parent: parent.map(str::to_string),
+            kind: "subagent",
+            agent_type: Some("Explore".to_string()),
+            description: Some(id.to_string()),
+            status,
+            tool: Some("Read".to_string()),
+            tool_state: Some("ok"),
+            tool_count: 2,
+            last_activity: Some(chrono::Utc::now()),
+            ..Default::default()
+        }
+    }
+
+    fn tree_view(agents: Vec<AgentActivity>) -> View {
+        let mut overview = Overview::empty(OverviewMode::Workflow, "test");
+        overview.stages.push(Stage {
+            id: "build".into(),
+            name: "Build".into(),
+            status: Some("open".into()),
+            depends_on: Vec::new(),
+            agent: None,
+            process: None,
+            provider: None,
+            model: None,
+            session: None,
+            terminal: None,
+            pane: None,
+            task: None,
+            findings: Vec::new(),
+            blockers: Vec::new(),
+            reference: None,
+            elapsed: None,
+            started_at: None,
+            association: Association::default(),
+            activity: Some(Activity {
+                agents,
+                ..Default::default()
+            }),
+            source: StageSource::Record,
+            depth: 0,
+        });
+        View::new(overview)
+    }
+
+    /// Every list row with the key that selects it, or `None` for a sub-row.
+    fn rows(view: &View) -> Vec<(Option<String>, String)> {
+        view.entries()
+            .into_iter()
+            .map(|e| (e.key, text(&e.line)))
+            .collect()
+    }
+
+    #[test]
+    fn agent_rows_sit_under_their_stage_in_tree_order() {
+        let view = tree_view(vec![
+            agent("main", None, "active"),
+            agent("b", Some("main"), "running"),
+            agent("b1", Some("b"), "done"),
+        ]);
+        let shown = rows(&view);
+        assert_eq!(shown.len(), 4);
+        assert_eq!(shown[0].0.as_deref(), Some("stage:build"));
+        for (row, level) in shown[1..].iter().zip(1..) {
+            assert_eq!(row.0, None);
+            assert!(row.1.starts_with(&" ".repeat(level * 2)), "{row:?}");
+        }
+        assert!(
+            shown[2].1.contains("● b  running  Read (ok) ×2  silent "),
+            "{shown:?}"
+        );
+        assert!(shown[3].1.contains("✓ b1  done"), "{shown:?}");
+    }
+
+    #[test]
+    fn an_agent_with_no_recorded_activity_shows_no_silence() {
+        let mut unknown = agent("main", None, "done");
+        unknown.last_activity = None;
+        let shown = rows(&tree_view(vec![unknown]));
+        assert!(shown[1].1.ends_with("done  Read (ok) ×2"), "{shown:?}");
+    }
+
+    #[test]
+    fn agent_rows_are_capped_and_t_hides_them() {
+        let agents: Vec<_> = (0..9)
+            .map(|i| agent(&format!("a{i}"), None, "done"))
+            .collect();
+        let mut view = tree_view(agents);
+        let shown = rows(&view);
+        assert_eq!(shown.len(), 1 + TREE_ROWS + 1);
+        assert!(
+            shown.last().unwrap().1.contains("… 3 more agent(s)"),
+            "{shown:?}"
+        );
+
+        // The detail pane holds every agent.
+        let detail: Vec<String> = view.stage_detail().iter().map(text).collect();
+        assert!(detail.contains(&" agents".to_string()), "{detail:?}");
+        assert_eq!(
+            detail.iter().filter(|l| l.contains("✓ a")).count(),
+            9,
+            "{detail:?}"
+        );
+
+        let toggle = Event::Key(crossterm::event::KeyEvent::new(
+            KeyCode::Char('t'),
+            KeyModifiers::NONE,
+        ));
+        view.handle(toggle.clone());
+        assert_eq!(rows(&view).len(), 1);
+        view.handle(toggle);
+        assert_eq!(rows(&view).len(), 1 + TREE_ROWS + 1);
     }
 }
