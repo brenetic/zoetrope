@@ -85,6 +85,18 @@ A running terminal is live activity, not an outcome. A stage passes because the
 workflow record or Beads says so. The detail pane shows `outcome`, `activity`,
 and `association` as separate fields.
 
+Each stage row also shows what the run records about the stage itself:
+
+- The deadline, as the time left (`due in 2h 4m`). A deadline that has passed
+  reads `overdue 5m` and is marked in red. A deadline that is missing or is
+  not an RFC 3339 time is not shown.
+- The number of findings and the number of blockers, each only when there is
+  at least one. The detail pane lists them.
+- What the stage is waiting on, from its own blocking dependencies that are
+  not closed. A closed, done or passed stage is shown waiting on nothing.
+  Waiting is not counted as a blocker, and the detail pane names each
+  dependency with its status.
+
 Under each stage the list shows the session's agent tree: the root agent, every
 subagent and every workflow group, each indented under its parent with its
 status, last tool, tool count and how long it has been silent. A stage shows at
@@ -124,10 +136,10 @@ bd update bd-123 --set-metadata agent_session="$SESSION_ID" \
 `agent_pane` is an `hc` address such as `t7` or `vps/t7`, or a Herdr pane id such
 as `w1:p1`. The viewer also reads `herdr_terminal`, `herdr_pane`, `agent`,
 `agent_name`, `agent_provider`, `provider`, `agent_model`, `model`, `task`,
-`findings`, `review_findings`, `blockers` and `blocked`. `agent_session` is the
-strongest join because it follows a resumed session to another pane. The pane id
-is the fallback. A terminal label is used too: `agent_session`, or any label
-ending in `.session`, as `hc get` reports it.
+`findings`, `review_findings`, `blockers`, `blocked`, `deadline`.
+`agent_session` is the strongest join because it follows a resumed session to
+another pane. The pane id is the fallback. A terminal label is used too:
+`agent_session`, or any label ending in `.session`, as `hc get` reports it.
 
 A stage maps to a process rather than an agent by setting `process` and no
 session. CodeRabbit is the example: its recorded status and findings are shown,
@@ -188,9 +200,10 @@ file is read once per refresh and is never written.
 ```
 
 `dependencies` is accepted as an alias for `depends_on`. `findings` and
-`blockers` accept a list or a newline-separated string. `reference` can hold a
-PR or commit URL that is already recorded. Start and end times are RFC 3339.
-The coordinator publishes associations by writing `session`, `terminal` and
+`blockers` accept a list or a newline-separated string. `deadline` is the RFC
+3339 time a review of the stage is due. `reference` can hold a PR or commit
+URL that is already recorded. Start and end times are RFC 3339. The
+coordinator publishes associations by writing `session`, `terminal` and
 `pane` on a stage; no daemon, socket or new service is involved.
 
 To resolve the record from the environment, set `ZOE_WORKFLOW` to its path. A
