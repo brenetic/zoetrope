@@ -22,7 +22,7 @@ use crate::state::Timeline;
 use crate::state::session::{AgentInfo, MAIN_ID, SessionModel, ToolState};
 use crate::tailer::ReplayItem;
 
-use super::model::{Overview, Stage};
+use super::model::Stage;
 
 /// Items folded between two rungs of a session's ladder. A backward seek
 /// re-folds at most this many items of that session.
@@ -86,6 +86,8 @@ impl SessionEvents {
 
     /// The fold of the first `due` items, from the newest rung at or below it.
     fn fold(&self, due: usize) -> SessionModel {
+        // Rung `r` holds the first `(r + 1) * STRIDE` items, so the fold
+        // resumes after them.
         let (mut model, from) = match (due / STRIDE).checked_sub(1) {
             Some(r) => (self.rungs[r].clone(), r * STRIDE),
             None => (SessionModel::new(self.session.clone()), 0),
@@ -113,25 +115,52 @@ impl SessionEvents {
     }
 }
 
-/// One stage's lane in the order the lanes are drawn: dependency depth first,
-/// then start time. A lane starts when its session's first event is dated, or
-/// when the record or tracker says the stage started. A lane with neither comes
-/// last, in the order the stages were given.
-pub fn lane_order(stages: &[Stage], events: &BTreeMap<String, SessionEvents>) -> Vec<usize> {
-    let start = |stage: &Stage| {
-        stage
-            .activity_session()
-            .and_then(|id| events.get(id))
-            .and_then(|e| e.items.iter().find_map(|i| i.ts()))
-            .or(stage.started_at)
-    };
-    let mut keyed: Vec<(usize, usize, bool, Option<DateTime<Utc>>)> = stages
-        .iter()
-        .enumerate()
-        .map(|(i, stage)| (i, stage.depth, start(stage).is_none(), start(stage)))
-        .collect();
-    keyed.sort_by_key(|(_, depth, none, start)| (*depth, *none, *start));
-    keyed.into_iter().map(|(i, ..)| i).collect()
+/// Everything the lanes layout reads: every session's events, the clock built
+/// from all of them, and the prompt eras. The loader assembles it off the UI
+/// thread, and the lanes layout takes it from the overview when it loads a
+/// snapshot.
+#[derive(Clone, Debug, Default)]
+pub struct LaneData {
+    /// Every readable session's events, keyed by session id.
+    pub events: BTreeMap<String, SessionEvents>,
+    /// One item per event of every session, ordered by its own timestamp.
+    merged: Vec<ReplayItem>,
+    /// Instants of the human prompts on any session's main thread, sorted.
+    eras: Vec<DateTime<Utc>>,
+}
+
+impl LaneData {
+    /// Merge every session's events by their own timestamps. Sessions keep
+    /// their file order when two events share a timestamp.
+    pub fn new(events: BTreeMap<String, SessionEvents>) -> Self {
+        let mut merged: Vec<ReplayItem> = events
+            .values()
+            .flat_map(|events| events.items.iter())
+            .map(|item| ReplayItem::at(item.ts(), Vec::new()))
+            .collect();
+        merged.sort_by(|a, b| match (a.ts(), b.ts()) {
+            (Some(x), Some(y)) => x.cmp(&y),
+            (None, None) => std::cmp::Ordering::Equal,
+            (None, _) => std::cmp::Ordering::Less,
+            (_, None) => std::cmp::Ordering::Greater,
+        });
+        let mut eras: Vec<DateTime<Utc>> = events
+            .values()
+            .flat_map(|events| events.items.iter())
+            .filter(|item| {
+                item.any(|f| {
+                    matches!(f.kind, FactKind::Prompt(_)) && f.agent.as_deref() == Some(MAIN_ID)
+                })
+            })
+            .filter_map(|item| item.ts())
+            .collect();
+        eras.sort();
+        LaneData {
+            events,
+            merged,
+            eras,
+        }
+    }
 }
 
 /// The shared playhead over every session of a run, and the per-session folds
@@ -149,49 +178,51 @@ pub struct Lanes {
 }
 
 impl Lanes {
-    /// Load the streams of a freshly read overview. A playhead parked in the
-    /// past keeps its instant. One that was following the edge follows the new
-    /// edge, and one paused at the edge stays where it was paused.
-    pub fn replace(&mut self, overview: &Overview) {
-        let parked = (!self.clock.following())
-            .then_some(self.clock.cursor)
-            .flatten();
-        let mut merged: Vec<ReplayItem> = overview
-            .events
-            .values()
-            .flat_map(|events| events.items.iter())
-            .map(|item| ReplayItem::at(item.ts(), Vec::new()))
-            .collect();
-        merged.sort_by(|a, b| match (a.ts(), b.ts()) {
-            (Some(x), Some(y)) => x.cmp(&y),
-            (None, None) => std::cmp::Ordering::Equal,
-            (None, _) => std::cmp::Ordering::Less,
-            (_, None) => std::cmp::Ordering::Greater,
-        });
+    /// Load a freshly read run. A playhead parked in the past keeps its
+    /// instant. One that was following the edge follows the new edge, and one
+    /// paused at the edge stays where it was paused. A read that produced no
+    /// events leaves the playhead and its intent as they were.
+    pub fn replace(&mut self, data: LaneData) {
+        let (was_following, cursor) = (self.clock.follow_head, self.clock.cursor);
         self.clock = Timeline::new();
-        self.clock.load_replay(merged, 1.0);
+        self.clock.load_replay(data.merged, 1.0);
         self.clock.replay = false;
-        if let Some(cursor) = parked {
-            self.place(cursor);
-        } else {
-            self.clock.cursor = self.clock.head_ts();
+        match self.clock.head_ts() {
+            None => {}
+            Some(_) if was_following => self.clock.cursor = self.clock.head_ts(),
+            Some(start) => {
+                let cursor = cursor.unwrap_or(start);
+                self.place(cursor);
+            }
         }
-        self.eras = overview
-            .events
-            .values()
-            .flat_map(|events| events.items.iter())
-            .filter(|item| {
-                item.any(|f| {
-                    matches!(f.kind, FactKind::Prompt(_)) && f.agent.as_deref() == Some(MAIN_ID)
-                })
-            })
-            .filter_map(|item| item.ts())
-            .collect();
-        self.eras.sort();
-        self.sessions = overview.events.clone();
+        self.eras = data.eras;
+        self.sessions = data.events;
         self.folds.clear();
     }
 
+    /// One stage's lane in the order the lanes are drawn: dependency depth
+    /// first, then start time. A lane starts when its session's first event is
+    /// dated, or when the record or tracker says the stage started. A lane
+    /// with neither comes last, in the order the stages were given.
+    pub fn lane_order(&self, stages: &[Stage]) -> Vec<usize> {
+        let start = |stage: &Stage| {
+            stage
+                .activity_session()
+                .and_then(|id| self.sessions.get(id))
+                .and_then(|e| e.items.iter().find_map(|i| i.ts()))
+                .or(stage.started_at)
+        };
+        let mut keyed: Vec<(usize, usize, bool, Option<DateTime<Utc>>)> = stages
+            .iter()
+            .enumerate()
+            .map(|(i, stage)| {
+                let start = start(stage);
+                (i, stage.depth, start.is_none(), start)
+            })
+            .collect();
+        keyed.sort_by_key(|(_, depth, none, start)| (*depth, *none, *start));
+        keyed.into_iter().map(|(i, ..)| i).collect()
+    }
     /// Whether the playhead rides the edge.
     pub fn following(&self) -> bool {
         self.clock.following()
@@ -201,20 +232,28 @@ impl Lanes {
         self.paused
     }
 
-    /// The right edge of the axis. A run still writing events extends to the
-    /// wall clock, so a tool pending at the edge is seen to run. A quiet or
-    /// finished run ends at its newest event, so an old run never grows an
-    /// empty tail toward the present.
-    pub fn edge(&self) -> Option<DateTime<Utc>> {
+    /// The edge a run that is still writing events is moving towards: the
+    /// wall clock while its newest event is recent, so a tool pending at the
+    /// edge is seen to run. A quiet or finished run ends at its newest event,
+    /// so an old run never grows an empty tail toward the present.
+    fn live_edge(&self) -> Option<DateTime<Utc>> {
         let head = self.clock.head_ts()?;
-        if !self.clock.following() {
-            return Some(head);
-        }
         Some(if (Utc::now() - head).num_seconds() < LIVE_WINDOW_SECS {
             Utc::now()
         } else {
             head
         })
+    }
+
+    /// The right edge of the axis. Parked or paused, it is the newest event or
+    /// the playhead, whichever is later: a playhead paused at a live edge sits
+    /// at the wall clock, ahead of the newest event.
+    pub fn edge(&self) -> Option<DateTime<Utc>> {
+        if self.clock.following() {
+            return self.live_edge();
+        }
+        let head = self.clock.head_ts()?;
+        Some(self.clock.cursor.map_or(head, |cursor| head.max(cursor)))
     }
 
     /// The axis: from the oldest event to the edge.
@@ -234,7 +273,13 @@ impl Lanes {
     /// The session's state at the playhead.
     pub fn model(&mut self, session: &str) -> Option<SessionModel> {
         let events = self.sessions.get(session)?;
-        let cursor = self.clock.cursor;
+        // A lane shows no state from after the instant it claims to show.
+        // That instant precedes the newest event when a session's clock runs
+        // ahead of the viewer's.
+        let cursor = match (self.clock.cursor, self.drawn_cursor()) {
+            (Some(cursor), Some(_)) => Some(cursor),
+            (cursor, _) => cursor,
+        };
         let model = Self::folded(events, &mut self.folds, cursor);
         Some(SessionEvents::settled(
             model.clone(),
@@ -260,7 +305,8 @@ impl Lanes {
         model
     }
 
-    /// Move the playhead to an instant. At or past the edge it follows the edge.
+    /// Move the playhead to an instant. At or past the live edge it follows
+    /// the edge.
     pub fn seek(&mut self, target: DateTime<Utc>) {
         self.place(target);
         if self.clock.follow_head {
@@ -269,11 +315,12 @@ impl Lanes {
     }
 
     /// Put the playhead at an instant and say whether that follows the edge.
-    /// Pause state is left alone.
+    /// In a run that is still writing, the edge is ahead of the newest event,
+    /// so an instant between the two is parked, not following. Pause state is
+    /// left alone.
     fn place(&mut self, target: DateTime<Utc>) {
-        let head = self.clock.head_ts();
         self.clock.cursor = Some(target);
-        self.clock.follow_head = head.is_none_or(|h| target >= h);
+        self.clock.follow_head = self.clock.head_ts().is_none_or(|h| target >= h);
         self.clock.reset_pacing();
     }
 
@@ -321,15 +368,16 @@ impl Lanes {
     /// Follow the edge again.
     pub fn go_live(&mut self) {
         self.paused = false;
-        match self.clock.head_ts() {
-            Some(head) => self.seek(head),
-            None => self.clock.follow_head = true,
-        }
+        self.clock.reset_pacing();
+        self.clock.cursor = self.live_edge();
+        self.clock.follow_head = true;
     }
 
     /// Freeze when playing, or resume from the playhead when paused or parked.
     pub fn toggle_pause(&mut self) {
         if self.playing() {
+            // Freeze at the instant on screen. At a live edge that is the
+            // wall clock, ahead of the newest event.
             self.paused = true;
             self.clock.follow_head = false;
         } else {
@@ -403,7 +451,7 @@ mod tests {
     use super::*;
     use crate::fact::{AgentKind, Fact, Outcome};
     use crate::workflow::model::{
-        Activity, AssociationState, OverviewMode, RecordStage, WorkflowRecord, from_record,
+        Activity, AssociationState, RecordStage, WorkflowRecord, from_record,
     };
 
     fn at(text: &str) -> DateTime<Utc> {
@@ -498,15 +546,13 @@ mod tests {
         )
     }
 
-    fn overview(events: Vec<SessionEvents>) -> Overview {
-        let mut out = Overview::empty(OverviewMode::Workflow, "run");
-        out.events = events.into_iter().map(|e| (e.session.clone(), e)).collect();
-        out
+    fn data(events: Vec<SessionEvents>) -> LaneData {
+        LaneData::new(events.into_iter().map(|e| (e.session.clone(), e)).collect())
     }
 
     fn lanes(events: Vec<SessionEvents>) -> Lanes {
         let mut lanes = Lanes::default();
-        lanes.replace(&overview(events));
+        lanes.replace(data(events));
         lanes
     }
 
@@ -574,7 +620,7 @@ mod tests {
             "a fresh edge runs to the wall clock"
         );
         assert!(live.drawn_cursor().unwrap() >= now);
-        live.seek(now);
+        live.go_live();
         assert!(live.following());
     }
 
@@ -666,14 +712,14 @@ mod tests {
         // The session grew while the playhead was parked.
         let mut grown = session_a();
         grown.items.push(prompt("2026-12-05T10:05:00Z"));
-        lanes.replace(&overview(vec![grown]));
+        lanes.replace(data(vec![grown]));
         assert_eq!(lanes.clock.cursor, Some(at("2026-12-05T10:00:03Z")));
         assert!(!lanes.following());
         assert_eq!(lanes.model("a").unwrap().tool_count(), 1);
 
         // Following the edge rides it to the new events.
         lanes.go_live();
-        lanes.replace(&overview(vec![session_b()]));
+        lanes.replace(data(vec![session_b()]));
         assert_eq!(lanes.clock.cursor, Some(at("2026-12-05T10:00:40Z")));
         assert!(lanes.following());
     }
@@ -688,7 +734,7 @@ mod tests {
             .items
             .push(tool_end("2026-12-05T10:00:50Z", MAIN_ID, "m2", Outcome::Ok));
         grown.items.push(prompt("2026-12-05T10:05:00Z"));
-        lanes.replace(&overview(vec![grown]));
+        lanes.replace(data(vec![grown]));
         assert_eq!(lanes.clock.cursor, Some(at("2026-12-05T10:00:30Z")));
         assert!(
             lanes.paused(),
@@ -818,11 +864,11 @@ mod tests {
                 ..Default::default()
             },
         )]);
-        let mut out = from_record(&record, &[], &activities, Vec::new(), Vec::new());
-        out.events = BTreeMap::from([("b".into(), session_b())]);
+        let out = from_record(&record, &[], &activities, Vec::new(), Vec::new());
         // `child` starts when its session does (09:59). `blank` has no start,
         // so it comes last.
-        let names: Vec<&str> = lane_order(&out.stages, &out.events)
+        let names: Vec<&str> = lanes(vec![session_b()])
+            .lane_order(&out.stages)
             .iter()
             .map(|&i| out.stages[i].id.as_str())
             .collect();

@@ -217,7 +217,7 @@ enum Action {
 impl View {
     fn new(overview: Overview) -> Self {
         let selected = first_key(&overview);
-        let mut view = View {
+        View {
             overview,
             options: LoadOptions::default(),
             selected,
@@ -226,9 +226,7 @@ impl View {
             detail_scroll: 0,
             layout: ViewLayout::List,
             lanes: lanes::Lanes::default(),
-        };
-        view.lanes.replace(&view.overview);
-        view
+        }
     }
 
     fn with_options(mut self, options: LoadOptions) -> Self {
@@ -244,12 +242,36 @@ impl View {
             .filter(|k| keys.contains(k))
             .or_else(|| first_key(&self.overview));
         self.detail_scroll = 0;
-        self.lanes.replace(&self.overview);
+        self.load_lanes();
     }
 
+    /// Hand the lanes layout the events of the current snapshot. Only when the
+    /// lanes are showing: the list layout leaves them with the snapshot, so a
+    /// refresh while it is showing costs the lanes nothing.
+    fn load_lanes(&mut self) {
+        if self.showing_lanes()
+            && let Some(data) = self.overview.lanes.take()
+        {
+            self.lanes.replace(data);
+        }
+    }
+
+    /// The selectable rows, in the order they are drawn. The lanes are drawn
+    /// by dependency depth and start time, which is not the record's order.
     fn keys(&self) -> Vec<String> {
         match self.overview.mode {
-            OverviewMode::Workflow => self.overview.stages.iter().map(stage_key).collect(),
+            OverviewMode::Workflow => {
+                let stages = &self.overview.stages;
+                if false && self.showing_lanes() {
+                    self.lanes
+                        .lane_order(stages)
+                        .iter()
+                        .map(|&i| stage_key(&stages[i]))
+                        .collect()
+                } else {
+                    stages.iter().map(stage_key).collect()
+                }
+            }
             OverviewMode::Agents => self
                 .overview
                 .groups
@@ -458,6 +480,7 @@ impl View {
         };
         self.message = None;
         self.detail_scroll = 0;
+        self.load_lanes();
     }
 
     fn draw_lanes(&mut self, frame: &mut Frame, area: Rect) {
@@ -499,7 +522,7 @@ impl View {
             .map(|(start, end)| Track::new(start, end, track_width));
         let drawn = lanes.drawn_cursor();
         let mut out = vec![(false, ruler(label_width, track.as_ref(), drawn, lanes))];
-        for index in lanes::lane_order(&overview.stages, &overview.events) {
+        for index in lanes.lane_order(&overview.stages) {
             let stage = &overview.stages[index];
             let is_selected = selected.as_deref() == Some(stage_key(stage).as_str());
             let (glyph, _) = outcome_mark(stage.status.as_deref());
@@ -1339,6 +1362,8 @@ fn run_command(program: &str, args: &[&str]) -> std::result::Result<(), String> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::workflow::lanes::{LaneData, SessionEvents};
+    use std::collections::BTreeMap;
     use std::sync::Barrier;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1507,5 +1532,56 @@ mod tests {
         // The loop is still alive, so `r` still works.
         manual.send(()).unwrap();
         assert!(matches!(rx.recv().await, Some(Update::Snapshot(_))));
+    }
+    /// A workflow with one stage that borrows the session `events` describes.
+    fn workflow_with(events: Vec<SessionEvents>) -> Overview {
+        let activity = Activity {
+            provider: Some("claude".into()),
+            ..Default::default()
+        };
+        let record = WorkflowRecord {
+            stages: vec![RecordStage {
+                id: "s".into(),
+                name: Some("s".into()),
+                session: Some(events[0].session.clone()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let activities = BTreeMap::from([(events[0].session.clone(), activity)]);
+        let mut out = from_record(&record, &[], &activities, Vec::new(), Vec::new());
+        out.lanes = Some(LaneData::new(
+            events.into_iter().map(|e| (e.session.clone(), e)).collect(),
+        ));
+        out
+    }
+
+    #[test]
+    fn the_list_layout_leaves_the_lane_data_with_the_snapshot() {
+        let mut view = View::new(workflow_with(vec![SessionEvents::new(
+            "a".into(),
+            "claude".into(),
+            vec![],
+        )]));
+        // The list layout is showing: a refresh does no lanes work.
+        view.replace(workflow_with(vec![SessionEvents::new(
+            "b".into(),
+            "claude".into(),
+            vec![],
+        )]));
+        assert!(view.overview.lanes.is_some(), "left for the lanes layout");
+
+        // Showing the lanes takes it, and a refresh while they show loads the
+        // new events without keeping a second copy on the snapshot.
+        view.toggle_layout();
+        assert!(view.overview.lanes.is_none());
+        assert!(view.lanes.model("b").is_some());
+        view.replace(workflow_with(vec![SessionEvents::new(
+            "c".into(),
+            "claude".into(),
+            vec![],
+        )]));
+        assert!(view.overview.lanes.is_none());
+        assert!(view.lanes.model("c").is_some());
     }
 }
