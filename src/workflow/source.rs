@@ -25,7 +25,7 @@ use serde_json::Value;
 use crate::opencode::db::{self as opencode_db, OpencodeDb};
 use crate::provider::{self, Provider, Target};
 use crate::state::session::{self, SessionModel};
-use crate::tailer::build_replay;
+use crate::tailer::read_replay;
 use crate::workflow::lanes::{LaneData, SessionEvents};
 use crate::workflow::model::*;
 
@@ -942,11 +942,17 @@ pub fn load_session(session_id: &str, provider_hint: Option<&str>) -> Result<Ses
     let only = provider_hint.and_then(Provider::parse);
     let session = provider::open(&Target::Id(session_id.to_string()), only)
         .map_err(|e| anyhow::anyhow!(e.to_string()))?;
-    let (items, _info, _seed) = build_replay(&session);
+    session_events(&session)
+}
+
+/// Read an open session. Every file the session names must be readable: one
+/// that has vanished or cannot be read is an error, so the session is reported
+/// as unreadable instead of shown with part of its history.
+fn session_events(session: &crate::provider::Session) -> Result<SessionEvents> {
     Ok(SessionEvents::new(
-        session_id.to_string(),
+        session.id.clone(),
         session.provider.name().to_string(),
-        items,
+        read_replay(session)?,
     ))
 }
 
@@ -1315,5 +1321,82 @@ mod tests {
         assert!(issues.is_err());
         assert_eq!(note.state, SourceState::Error);
         assert!(note.detail.contains("timed out"), "{}", note.detail);
+    }
+
+    /// A Claude session on disk: a main transcript, one subagent transcript
+    /// that is tailed, and the subagent's metadata sidecar that is read whole.
+    fn write_session(dir: &Path) -> PathBuf {
+        use std::io::Write;
+
+        let id = "33333333-3333-4333-8333-333333333333";
+        let sub_dir = dir.join(id).join("subagents");
+        std::fs::create_dir_all(&sub_dir).unwrap();
+        let main = dir.join(format!("{id}.jsonl"));
+        std::fs::File::create(&main)
+            .unwrap()
+            .write_all(
+                concat!(
+                    r#"{"type":"user","uuid":"u1","parentUuid":null,"timestamp":"2026-06-05T10:00:00.000Z","message":{"role":"user","content":"start"}}"#, "\n",
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+        std::fs::File::create(sub_dir.join("agent-aaaaaaaaaaaaaaaaa.jsonl"))
+            .unwrap()
+            .write_all(
+                concat!(
+                    r#"{"type":"user","uuid":"s1","parentUuid":null,"isSidechain":true,"agentId":"aaaaaaaaaaaaaaaaa","timestamp":"2026-06-05T10:01:00.000Z","message":{"role":"user","content":"task"}}"#, "\n",
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+        std::fs::File::create(sub_dir.join("agent-aaaaaaaaaaaaaaaaa.meta.json"))
+            .unwrap()
+            .write_all(br#"{"agentType":"guide","toolUseId":"t1"}"#)
+            .unwrap();
+        main
+    }
+
+    #[test]
+    fn a_file_lost_before_the_read_makes_the_session_unreadable() {
+        let root = std::env::temp_dir().join(format!("zoe_vanishing_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let id = "33333333-3333-4333-8333-333333333333";
+        let open = |dir: &Path| {
+            let main = write_session(dir);
+            provider::open(&Target::Path(main), None).unwrap()
+        };
+
+        // Whole, the session reads.
+        let session = open(&root.join("whole"));
+        assert_eq!(session_events(&session).unwrap().items.len(), 3);
+
+        // A subagent transcript removed after the session was opened, before
+        // its files were read.
+        let lost = root.join("lost_transcript");
+        let session = open(&lost);
+        let transcript = lost
+            .join(id)
+            .join("subagents")
+            .join("agent-aaaaaaaaaaaaaaaaa.jsonl");
+        std::fs::remove_file(&transcript).unwrap();
+        let error = session_events(&session).unwrap_err().to_string();
+        assert!(error.contains("agent-aaaaaaaaaaaaaaaaa.jsonl"), "{error}");
+
+        // A metadata sidecar removed in the same window.
+        let lost = root.join("lost_sidecar");
+        let session = open(&lost);
+        let sidecar = lost
+            .join(id)
+            .join("subagents")
+            .join("agent-aaaaaaaaaaaaaaaaa.meta.json");
+        std::fs::remove_file(&sidecar).unwrap();
+        let error = session_events(&session).unwrap_err().to_string();
+        assert!(
+            error.contains("agent-aaaaaaaaaaaaaaaaa.meta.json"),
+            "{error}"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

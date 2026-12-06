@@ -8,6 +8,7 @@
 
 use std::path::Path;
 
+use anyhow::Context;
 use tokio::sync::mpsc;
 
 use crate::provider::{Provider, ReadMode, Session, Stream, Target, open};
@@ -94,6 +95,9 @@ pub(crate) async fn run_replay(
 /// relative order. Missing-timestamp entries inherit the previous entry's
 /// timestamp *within their own file* before the merge sort, so they ride along
 /// with their predecessor.
+///
+/// Best effort, for the live tailer: a file that cannot be read right now
+/// contributes nothing and a later tick reads it.
 pub(crate) fn build_replay(
     session: &Session,
 ) -> (Vec<ReplayItem>, crate::state::SessionInfo, SnapshotSeed) {
@@ -122,38 +126,83 @@ pub(crate) fn build_replay(
         }
     }
 
-    // Route untimed session-level metadata into the info store and DROP it
-    // from the timeline — it isn't activity, and being untimed it would clump at
-    // the front. Done here, in file (chronological) order, so latest-wins holds.
-    let mut info = crate::state::SessionInfo::default();
-    items.retain_mut(|item| item.take_session_meta(&mut info));
-
-    // Date the undated items (sidecar births, ledger endings) and stably sort.
-    date_and_sort(&mut items);
-
+    let (items, info) = settle(items);
     (items, info, seed)
 }
 
-/// Parse all complete lines of a file into [`ReplayItem`]s through `stream`.
-/// Returns the number of bytes consumed — up to and including the last
-/// newline; a trailing newline-less fragment is a mid-write line, left for the
-/// follow-up tail to emit once its newline lands.
-fn parse_file_into(path: &Path, stream: &mut Stream, items: &mut Vec<ReplayItem>) -> u64 {
-    let Ok(bytes) = std::fs::read(path) else {
-        return 0;
-    };
+/// Read a session's events for a viewer that shows the result as the whole
+/// truth about the session. Unlike [`build_replay`], a file that has vanished
+/// or cannot be read is an error naming it, whether it is tailed or read
+/// whole: a session shown with a file missing would look complete and be
+/// wrong. The tailer keeps the best-effort read, because it tries again on
+/// its next tick.
+pub(crate) fn read_replay(session: &Session) -> anyhow::Result<Vec<ReplayItem>> {
+    let mut items: Vec<ReplayItem> = Vec::new();
+    let p = session.provider;
+    for file in session.every_file() {
+        let path = file.path.display().to_string();
+        match file.read {
+            ReadMode::Tail => {
+                let bytes = std::fs::read(&file.path).with_context(|| format!("reading {path}"))?;
+                let (text, _) = complete_lines(&bytes);
+                let mut stream = p.stream_for(file);
+                items.extend(
+                    text.lines()
+                        .filter_map(|line| stream.push(line))
+                        .map(ReplayItem::new),
+                );
+            }
+            ReadMode::Whole => {
+                let text = std::fs::read_to_string(&file.path)
+                    .with_context(|| format!("reading {path}"))?;
+                if let Some(statement) = p.sidecar(file, &text) {
+                    items.push(ReplayItem::new(statement));
+                }
+            }
+        }
+    }
+    Ok(settle(items).0)
+}
+
+/// Route untimed session-level metadata into the info store and DROP it from
+/// the timeline: it isn't activity, and being untimed it would clump at the
+/// front. Done in file (chronological) order, so latest-wins holds. Then date
+/// the undated items (sidecar births, ledger endings) and stably sort.
+fn settle(mut items: Vec<ReplayItem>) -> (Vec<ReplayItem>, crate::state::SessionInfo) {
+    let mut info = crate::state::SessionInfo::default();
+    items.retain_mut(|item| item.take_session_meta(&mut info));
+    date_and_sort(&mut items);
+    (items, info)
+}
+
+/// The complete lines of a transcript file, as text, and how many bytes they
+/// take: up to and including the last newline. A trailing newline-less
+/// fragment is a mid-write line, left for whoever reads next.
+fn complete_lines(bytes: &[u8]) -> (String, u64) {
     let consumed = bytes
         .iter()
         .rposition(|&b| b == b'\n')
         .map(|i| i + 1)
         .unwrap_or(0);
-    let text = String::from_utf8_lossy(&bytes[..consumed]);
+    (
+        String::from_utf8_lossy(&bytes[..consumed]).into_owned(),
+        consumed as u64,
+    )
+}
+
+/// Parse all complete lines of a file into [`ReplayItem`]s through `stream`.
+/// Returns the number of bytes consumed by those lines.
+fn parse_file_into(path: &Path, stream: &mut Stream, items: &mut Vec<ReplayItem>) -> u64 {
+    let Ok(bytes) = std::fs::read(path) else {
+        return 0;
+    };
+    let (text, consumed) = complete_lines(&bytes);
     items.extend(
         text.lines()
             .filter_map(|l| stream.push(l))
             .map(ReplayItem::new),
     );
-    consumed as u64
+    consumed
 }
 
 #[cfg(test)]
