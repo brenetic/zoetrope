@@ -293,6 +293,8 @@ pub struct Stage {
     pub blockers: Vec<String>,
     pub reference: Option<String>,
     pub elapsed: Option<String>,
+    /// When the record or tracker says the stage started.
+    pub started_at: Option<DateTime<Utc>>,
     pub association: Association,
     pub activity: Option<Activity>,
     pub source: StageSource,
@@ -300,6 +302,20 @@ pub struct Stage {
 }
 
 impl Stage {
+    /// The session whose activity this stage shows: only the one it explicitly
+    /// names, or that its one matching terminal reports, and only when that
+    /// session was read. A missing, stale or conflicting association names none,
+    /// so it never borrows another stage's activity.
+    pub fn activity_session(&self) -> Option<&str> {
+        self.activity.as_ref()?;
+        self.session.as_deref().or_else(|| {
+            self.association
+                .terminal
+                .as_ref()
+                .and_then(|terminal| terminal.session.as_deref())
+        })
+    }
+
     pub fn assigned(&self) -> Option<&str> {
         self.process.as_deref().or(self.agent.as_deref())
     }
@@ -365,6 +381,7 @@ pub fn from_record(
                 blockers: s.blockers.iter().map(|b| redact(b)).collect(),
                 reference: s.reference.clone(),
                 elapsed,
+                started_at: started,
                 association: Association::default(),
                 activity: None,
                 source: StageSource::Record,
@@ -503,6 +520,7 @@ pub fn from_beads(
             blockers,
             reference: issue.external_ref.clone(),
             elapsed,
+            started_at: start,
             association: Association::default(),
             activity: None,
             source: StageSource::Beads,

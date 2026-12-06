@@ -7,7 +7,7 @@
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use crossterm::event::{Event, EventStream, KeyCode, KeyEventKind, KeyModifiers};
@@ -19,11 +19,18 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 use tokio::sync::mpsc;
 
+use crate::fact::AgentKind;
+use crate::state::session::ToolState;
 use crate::ui::truncate;
+use crate::workflow::lanes::{self, Track, tool_spans};
 use crate::workflow::model::*;
 use crate::workflow::source::{self, LoadOptions};
 
 const GOLD: Color = Color::Indexed(178);
+/// Tool calls that ended well, in a green that leaves red and gold to stand out.
+const RAN: Color = Color::Indexed(71);
+/// Agent rows drawn for one lane before the rest are counted.
+const MAX_LANE_AGENTS: usize = 12;
 const GREEN: Color = Color::Green;
 const RED: Color = Color::Red;
 const MUTED: Color = Color::Gray;
@@ -60,7 +67,11 @@ pub async fn run(options: LoadOptions, refresh: Duration) -> Result<()> {
     });
 
     let mut tick = tokio::time::interval(Duration::from_millis(250));
+    let mut last = Instant::now();
     let result = loop {
+        let now = Instant::now();
+        view.lanes.advance(now - last);
+        last = now;
         if let Err(e) = terminal.draw(|frame| view.draw(frame)) {
             break Err(e.into());
         }
@@ -185,6 +196,14 @@ struct View {
     message: Option<String>,
     help: bool,
     detail_scroll: u16,
+    layout: ViewLayout,
+    lanes: lanes::Lanes,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ViewLayout {
+    List,
+    Lanes,
 }
 
 enum Action {
@@ -198,14 +217,18 @@ enum Action {
 impl View {
     fn new(overview: Overview) -> Self {
         let selected = first_key(&overview);
-        View {
+        let mut view = View {
             overview,
             options: LoadOptions::default(),
             selected,
             message: None,
             help: false,
             detail_scroll: 0,
-        }
+            layout: ViewLayout::List,
+            lanes: lanes::Lanes::default(),
+        };
+        view.lanes.replace(&view.overview);
+        view
     }
 
     fn with_options(mut self, options: LoadOptions) -> Self {
@@ -221,6 +244,7 @@ impl View {
             .filter(|k| keys.contains(k))
             .or_else(|| first_key(&self.overview));
         self.detail_scroll = 0;
+        self.lanes.replace(&self.overview);
     }
 
     fn keys(&self) -> Vec<String> {
@@ -256,6 +280,40 @@ impl View {
             }
             KeyCode::Char('?') => {
                 self.help = !self.help;
+                Action::None
+            }
+            KeyCode::Tab | KeyCode::BackTab => {
+                self.toggle_layout();
+                Action::None
+            }
+            KeyCode::Left | KeyCode::Char('h') if self.showing_lanes() => {
+                self.lanes.step(-1);
+                Action::None
+            }
+            KeyCode::Right | KeyCode::Char('l') if self.showing_lanes() => {
+                self.lanes.step(1);
+                Action::None
+            }
+            KeyCode::Home if self.showing_lanes() => {
+                if let Some(start) = self.lanes.span().map(|(start, _)| start) {
+                    self.lanes.seek(start);
+                }
+                Action::None
+            }
+            KeyCode::End | KeyCode::Char('L') if self.showing_lanes() => {
+                self.lanes.go_live();
+                Action::None
+            }
+            KeyCode::Char(' ') if self.showing_lanes() => {
+                self.lanes.toggle_pause();
+                Action::None
+            }
+            KeyCode::Char('[') if self.showing_lanes() => {
+                self.lanes.seek_prompt(false);
+                Action::None
+            }
+            KeyCode::Char(']') if self.showing_lanes() => {
+                self.lanes.seek_prompt(true);
                 Action::None
             }
             KeyCode::Char('j') | KeyCode::Down => {
@@ -358,23 +416,181 @@ impl View {
         ])
         .areas(area);
         self.draw_header(frame, head);
-        let (list_area, detail_area) = if body.width >= 100 {
-            let [left, right] =
-                Layout::horizontal([Constraint::Percentage(46), Constraint::Percentage(54)])
-                    .areas(body);
-            (left, right)
+        if self.showing_lanes() {
+            self.draw_lanes(frame, body);
         } else {
-            let [top, bottom] =
-                Layout::vertical([Constraint::Percentage(45), Constraint::Percentage(55)])
-                    .areas(body);
-            (top, bottom)
-        };
-        self.draw_list(frame, list_area);
-        self.draw_detail(frame, detail_area);
+            let (list_area, detail_area) = if body.width >= 100 {
+                let [left, right] =
+                    Layout::horizontal([Constraint::Percentage(46), Constraint::Percentage(54)])
+                        .areas(body);
+                (left, right)
+            } else {
+                let [top, bottom] =
+                    Layout::vertical([Constraint::Percentage(45), Constraint::Percentage(55)])
+                        .areas(body);
+                (top, bottom)
+            };
+            self.draw_list(frame, list_area);
+            self.draw_detail(frame, detail_area);
+        }
         self.draw_footer(frame, foot);
         if self.help {
             self.draw_help(frame, area);
         }
+    }
+
+    /// Lanes are drawn only for a workflow: with no stages there is nothing
+    /// to put in lanes, and the view never infers them.
+    fn showing_lanes(&self) -> bool {
+        self.layout == ViewLayout::Lanes && self.overview.mode == OverviewMode::Workflow
+    }
+
+    fn toggle_layout(&mut self) {
+        if self.overview.mode == OverviewMode::Agents {
+            self.message = Some(
+                "lanes need a workflow record or a Beads run; stages are not inferred".to_string(),
+            );
+            return;
+        }
+        self.layout = match self.layout {
+            ViewLayout::List => ViewLayout::Lanes,
+            ViewLayout::Lanes => ViewLayout::List,
+        };
+        self.message = None;
+        self.detail_scroll = 0;
+    }
+
+    fn draw_lanes(&mut self, frame: &mut Frame, area: Rect) {
+        let label_width = (usize::from(area.width) / 3).clamp(26, 48);
+        let track_width = usize::from(area.width.saturating_sub(label_width as u16 + 2));
+        let lines = self.lane_lines(label_width, track_width);
+        let inner_height = usize::from(area.height.saturating_sub(2));
+        let header = lines
+            .iter()
+            .position(|(selected, _)| *selected)
+            .unwrap_or(0);
+        let top = header
+            .saturating_sub(2)
+            .saturating_add(usize::from(self.detail_scroll))
+            .min(lines.len().saturating_sub(inner_height));
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(MUTED))
+            .title_top(Line::from(" lanes ").style(Style::default().fg(GOLD)));
+        frame.render_widget(
+            Paragraph::new(lines.into_iter().map(|(_, line)| line).collect::<Vec<_>>())
+                .block(block)
+                .scroll((top as u16, 0)),
+            area,
+        );
+    }
+
+    /// One lane per stage: a header with the recorded outcome and the counts
+    /// at the playhead, then a row for each agent that exists at the playhead.
+    fn lane_lines(&mut self, label_width: usize, track_width: usize) -> Vec<(bool, Line<'static>)> {
+        let Self {
+            overview,
+            lanes,
+            selected,
+            ..
+        } = self;
+        let track = lanes
+            .span()
+            .map(|(start, end)| Track::new(start, end, track_width));
+        let drawn = lanes.drawn_cursor();
+        let mut out = vec![(false, ruler(label_width, track.as_ref(), drawn, lanes))];
+        for index in lanes::lane_order(&overview.stages, &overview.events) {
+            let stage = &overview.stages[index];
+            let is_selected = selected.as_deref() == Some(stage_key(stage).as_str());
+            let (glyph, _) = outcome_mark(stage.status.as_deref());
+            let mut header = format!(
+                " {} {glyph} [{}] {}",
+                if is_selected { "▸" } else { " " },
+                stage.status.as_deref().unwrap_or("unknown"),
+                stage.name
+            );
+            if stage.association.state != AssociationState::Linked {
+                header.push_str(" · ");
+                header.push_str(stage.association.state.label());
+            }
+            if stage.process.is_some() {
+                header.push_str(" · process");
+            }
+            let model = stage
+                .activity_session()
+                .and_then(|session| lanes.model(session));
+            if let Some(model) = &model {
+                let mut agents = 0;
+                let mut failed = 0;
+                for id in model.spawn_order() {
+                    let Some(agent) = model.agent(id) else {
+                        continue;
+                    };
+                    if agent.kind == AgentKind::Group {
+                        continue;
+                    }
+                    agents += 1;
+                    failed += agent
+                        .tool_calls()
+                        .filter(|call| call.state == ToolState::Err)
+                        .count();
+                }
+                let agents_plural = if agents == 1 { "" } else { "s" };
+                let tools = model.tool_count();
+                let tools_plural = if tools == 1 { "" } else { "s" };
+                header.push_str(&format!(
+                    " · {agents} agent{agents_plural} · {tools} tool{tools_plural}"
+                ));
+                if failed > 0 {
+                    header.push_str(&format!(" · {failed} failed"));
+                }
+            }
+            out.push((
+                is_selected,
+                Line::from(Span::styled(
+                    truncate(&header, label_width),
+                    if is_selected {
+                        Style::default().fg(GOLD).add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::default().fg(TEXT)
+                    },
+                )),
+            ));
+            let Some(model) = model else {
+                let note = if stage.process.is_some() {
+                    "   a process keeps its recorded outcome and has no agent session"
+                } else {
+                    "   no activity borrowed"
+                };
+                out.push((false, muted(note)));
+                continue;
+            };
+            let agents: Vec<&str> = model
+                .spawn_order()
+                .filter(|id| {
+                    model
+                        .agent(id)
+                        .is_some_and(|agent| agent.kind != AgentKind::Group)
+                })
+                .collect();
+            for id in agents.iter().take(MAX_LANE_AGENTS) {
+                let agent = model.agent(id).expect("filtered to existing agents");
+                out.push((
+                    false,
+                    agent_line(agent, id, label_width, track.as_ref(), drawn),
+                ));
+            }
+            if agents.len() > MAX_LANE_AGENTS {
+                out.push((
+                    false,
+                    muted(&format!(
+                        "   {} more agents",
+                        agents.len() - MAX_LANE_AGENTS
+                    )),
+                ));
+            }
+        }
+        out
     }
 
     fn draw_header(&self, frame: &mut Frame, area: Rect) {
@@ -737,8 +953,13 @@ impl View {
 
     fn draw_footer(&self, frame: &mut Frame, area: Rect) {
         let text = self.message.clone().unwrap_or_else(|| {
-            " j/k move · f focus terminal · g open session graph · r refresh · ? help · q quit "
-                .to_string()
+            if self.showing_lanes() {
+                " tab list · h/l or arrows scrub · space pause · [ ] prompt era · end live · j/k lane · f focus · g graph · r refresh · ? help · q quit "
+                    .to_string()
+            } else {
+                " j/k move · tab lanes · f focus terminal · g open session graph · r refresh · ? help · q quit "
+                    .to_string()
+            }
         });
         frame.render_widget(
             Paragraph::new(Line::from(Span::styled(
@@ -751,7 +972,7 @@ impl View {
 
     fn draw_help(&self, frame: &mut Frame, area: Rect) {
         let w = area.width.min(66);
-        let h = area.height.min(17);
+        let h = area.height.min(21);
         if w < 28 || h < 8 {
             return;
         }
@@ -766,6 +987,14 @@ impl View {
             Line::from(""),
             Line::from(Span::styled(
                 " j / k      move between rows",
+                Style::default().fg(TEXT),
+            )),
+            Line::from(Span::styled(
+                " tab        switch between the list and the lanes layouts",
+                Style::default().fg(TEXT),
+            )),
+            Line::from(Span::styled(
+                " arrows     in lanes: scrub. Space pauses, [ and ] step between prompts, end returns to live.",
                 Style::default().fg(TEXT),
             )),
             Line::from(Span::styled(
@@ -902,6 +1131,140 @@ fn bullet(text: &str) -> Line<'static> {
         format!("   - {text}"),
         Style::default().fg(TEXT),
     ))
+}
+
+/// The first line of untrusted display text, with newlines gone.
+fn one_line(text: &str) -> String {
+    text.lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("")
+        .to_string()
+}
+
+fn clock_text(ts: Option<chrono::DateTime<chrono::Utc>>, dated: bool) -> String {
+    let Some(ts) = ts else {
+        return "-".to_string();
+    };
+    let local = ts.with_timezone(&chrono::Local);
+    if dated {
+        local.format("%m-%d %H:%M").to_string()
+    } else {
+        local.format("%H:%M:%S").to_string()
+    }
+}
+
+fn muted(text: &str) -> Line<'static> {
+    Line::from(Span::styled(text.to_string(), Style::default().fg(MUTED)))
+}
+
+/// The line above the lanes: where the run starts and ends, with a marker at
+/// the playhead, and the instant the lanes are drawn as of.
+fn ruler(
+    label_width: usize,
+    track: Option<&Track>,
+    drawn: Option<chrono::DateTime<chrono::Utc>>,
+    lanes: &lanes::Lanes,
+) -> Line<'static> {
+    let Some(track) = track else {
+        return muted(" no session events read for this run yet");
+    };
+    let (start, end) = (track.start, track.end);
+    let state = match (lanes.following(), lanes.paused()) {
+        (true, false) => "live".to_string(),
+        (true, true) => format!("paused {}", clock_text(drawn, false)),
+        (false, _) => format!("as of {}", clock_text(drawn, false)),
+    };
+    let dated = end - start > chrono::Duration::hours(24);
+    let start_text = clock_text(Some(start), dated);
+    let end_text = clock_text(Some(end), dated);
+    let gap = track
+        .width
+        .saturating_sub(start_text.len() + end_text.len());
+    let mut text = format!("{start_text}{:gap$}{end_text}", "");
+    // The marker goes in the gap between the two times, never over one.
+    if let Some(column) = drawn.map(|ts| track.column(ts))
+        && column < gap + start_text.len()
+    {
+        text.replace_range(column..column + 1, "▼");
+    }
+    Line::from(vec![
+        Span::styled(
+            truncate(
+                &format!("{:<label_width$}", format!(" {state}")),
+                label_width,
+            ),
+            Style::default().fg(GOLD),
+        ),
+        Span::styled(text, Style::default().fg(MUTED)),
+    ])
+}
+
+/// One agent's row: who it is, then its tool calls as stretches of the track.
+/// A call that ended well is green, a failed one red, one still running gold
+/// with its head at the playhead.
+fn agent_line(
+    agent: &crate::state::session::AgentInfo,
+    id: &str,
+    label_width: usize,
+    track: Option<&Track>,
+    drawn: Option<chrono::DateTime<chrono::Utc>>,
+) -> Line<'static> {
+    let main = agent.kind == AgentKind::Main;
+    let name = match (&agent.description, &agent.agent_type) {
+        _ if main => "main".to_string(),
+        (Some(text), _) => redact(&one_line(text)),
+        (None, Some(text)) => redact(&one_line(text)),
+        (None, None) => id.chars().take(8).collect(),
+    };
+    let name = truncate(
+        &format!("{}{name}", if main { "  " } else { "  └ " }),
+        label_width,
+    );
+    let label = truncate(&format!("{name:<label_width$}"), label_width);
+    let mut spans = vec![Span::styled(label, Style::default().fg(MUTED))];
+    let Some(track) = track.filter(|track| track.width > 0) else {
+        return Line::from(spans);
+    };
+    let mut cells = vec![(char::from(b' '), TEXT); track.width];
+    if let Some(until) = drawn {
+        let mut calls = tool_spans(agent, until);
+        // Failures are painted last so a later call never hides one.
+        calls.sort_by_key(|span| span.state == ToolState::Err);
+        for call in calls {
+            let (glyph, colour) = match call.state {
+                ToolState::Ok => ('█', RAN),
+                ToolState::Err => ('×', RED),
+                ToolState::Pending => ('█', GOLD),
+            };
+            let from = track.column(call.start);
+            let to = track.column(call.end).max(from);
+            for cell in &mut cells[from..=to] {
+                *cell = (glyph, colour);
+            }
+            if call.state == ToolState::Pending {
+                cells[to] = ('>', GOLD);
+            }
+        }
+        let playhead = track.column(until);
+        if cells[playhead].0 == ' ' {
+            cells[playhead] = ('│', GOLD);
+        }
+    }
+    let mut run = String::new();
+    let mut current = cells[0];
+    for &(glyph, colour) in &cells {
+        if (glyph, colour) != current {
+            spans.push(Span::styled(
+                std::mem::take(&mut run),
+                Style::default().fg(current.1),
+            ));
+            current = (glyph, colour);
+        }
+        run.push(glyph);
+    }
+    spans.push(Span::styled(run, Style::default().fg(current.1)));
+    Line::from(spans)
 }
 
 fn age(ts: chrono::DateTime<chrono::Utc>) -> String {
