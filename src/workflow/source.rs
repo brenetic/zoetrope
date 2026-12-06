@@ -26,7 +26,7 @@ use crate::opencode::db::{self as opencode_db, OpencodeDb};
 use crate::provider::{self, Provider, Target};
 use crate::state::session::{self, SessionModel};
 use crate::tailer::build_replay;
-use crate::workflow::lanes::SessionEvents;
+use crate::workflow::lanes::{LaneData, SessionEvents};
 use crate::workflow::model::*;
 
 #[derive(Debug, Clone, Default)]
@@ -82,7 +82,7 @@ pub fn load(options: &LoadOptions) -> Overview {
         }
         sources.push(session_source(&activities, record.stages.len()));
         let mut out = from_record(&record, &terminals, &activities, sources, errors);
-        out.events = events;
+        out.lanes = Some(LaneData::new(events));
         if let Some(tracker) = &options.tracker {
             out.tracker = Some(tracker.display().to_string());
         }
@@ -164,7 +164,7 @@ pub fn load(options: &LoadOptions) -> Overview {
                                 out
                             }
                         };
-                        out.events = events;
+                        out.lanes = Some(LaneData::new(events));
                         out
                     }
                     Err(e) => {
