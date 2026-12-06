@@ -193,10 +193,7 @@ impl Lanes {
                 self.clock.follow_head = was_following;
             }
             Some(_) if was_following => self.clock.cursor = self.clock.head_ts(),
-            Some(start) => {
-                let cursor = cursor.unwrap_or(start);
-                self.place(cursor);
-            }
+            Some(start) => self.place(cursor.unwrap_or(start)),
         }
         self.eras = data.eras;
         self.sessions = data.events;
