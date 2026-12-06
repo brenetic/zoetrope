@@ -981,6 +981,7 @@ pub fn format_elapsed(secs: i64) -> String {
 
 pub(crate) fn first_line(text: &str) -> String {
     text.lines()
+        .map(str::trim)
         .find(|l| !l.is_empty())
         .unwrap_or("")
         .chars()
@@ -1682,5 +1683,14 @@ mod tests {
             ]
         );
         assert_eq!(tree(vec![agent("x", "x")]), vec![("x".to_string(), 0)]);
+    }
+
+    #[test]
+    fn first_line_skips_lines_that_are_only_whitespace() {
+        assert_eq!(
+            first_line("   \n  real content here  \n"),
+            "real content here"
+        );
+        assert_eq!(first_line("   "), "");
     }
 }
