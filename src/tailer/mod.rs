@@ -61,7 +61,7 @@ pub use opencode::OpencodeTarget;
 #[cfg(feature = "native")]
 use opencode::run_opencode;
 #[cfg(feature = "native")]
-pub(crate) use replay::build_replay;
+pub(crate) use replay::read_replay;
 #[cfg(feature = "native")]
 use replay::run_replay;
 
