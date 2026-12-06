@@ -319,8 +319,9 @@ impl Lanes {
     /// so an instant between the two is parked, not following. Pause state is
     /// left alone.
     fn place(&mut self, target: DateTime<Utc>) {
+        let edge = self.live_edge();
         self.clock.cursor = Some(target);
-        self.clock.follow_head = self.clock.head_ts().is_none_or(|h| target >= h);
+        self.clock.follow_head = edge.is_none_or(|edge| target >= edge);
         self.clock.reset_pacing();
     }
 
@@ -330,7 +331,7 @@ impl Lanes {
         let Some((start, end)) = self.span() else {
             return;
         };
-        let from = self.clock.cursor.unwrap_or(start);
+        let from = self.drawn_cursor().unwrap_or(start);
         let step = (end - start).num_milliseconds() / 60;
         let target = from + chrono::Duration::milliseconds(step * direction as i64);
         if target < start {
@@ -378,6 +379,7 @@ impl Lanes {
         if self.playing() {
             // Freeze at the instant on screen. At a live edge that is the
             // wall clock, ahead of the newest event.
+            self.clock.cursor = self.drawn_cursor();
             self.paused = true;
             self.clock.follow_head = false;
         } else {
@@ -973,5 +975,62 @@ mod tests {
         let track = Track::new(at("2026-12-05T10:00:00Z"), at("2026-12-05T10:01:00Z"), 61);
         assert_eq!(track.column(at("2026-12-05T11:00:00Z")), 60);
         assert_eq!(track.column(at("2026-12-05T10:01:00Z")), 60);
+    }
+
+    /// A session whose newest event is a minute old: recent enough that the
+    /// run counts as live and its edge is the wall clock.
+    fn live_session() -> SessionEvents {
+        let head = Utc::now() - chrono::Duration::seconds(60);
+        SessionEvents::new(
+            "live".into(),
+            "claude".into(),
+            vec![ReplayItem::at(
+                Some(head),
+                vec![Fact {
+                    agent: Some(MAIN_ID.to_string()),
+                    ts: Some(head),
+                    kind: FactKind::ToolStart {
+                        call: "p".into(),
+                        name: "Bash".into(),
+                        summary: None,
+                    },
+                }],
+            )],
+        )
+    }
+
+    #[test]
+    fn pausing_or_stepping_back_from_a_live_edge_starts_where_it_is_drawn() {
+        let head = Utc::now() - chrono::Duration::seconds(60);
+        let mut lanes = super::tests::lanes(vec![live_session()]);
+        let drawn = lanes.drawn_cursor().unwrap();
+        assert!(
+            drawn - head >= chrono::Duration::seconds(59),
+            "a live edge is drawn at the wall clock"
+        );
+
+        // Pausing freezes the instant on screen, not the newest event.
+        lanes.toggle_pause();
+        assert!(lanes.paused());
+        let frozen = lanes.drawn_cursor().unwrap();
+        assert!(
+            frozen - head >= chrono::Duration::seconds(59),
+            "paused at {frozen}, newest event at {head}"
+        );
+        assert!(
+            lanes.edge().unwrap() >= frozen,
+            "the axis still reaches the paused instant"
+        );
+
+        // One step back moves one step back from the instant on screen.
+        let mut lanes = super::tests::lanes(vec![live_session()]);
+        let newest = lanes.clock.head_ts().unwrap();
+        lanes.step(-1);
+        let stepped = lanes.drawn_cursor().unwrap();
+        assert!(
+            stepped > newest,
+            "one step back landed at {stepped}, before the newest event at {newest}"
+        );
+        assert!(!lanes.following());
     }
 }
