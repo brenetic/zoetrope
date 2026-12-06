@@ -57,13 +57,37 @@ command = "furkankly.zoetrope.open"
 description = "zoetrope: session graph (overlay)"
 ```
 
+`setup-keys` also binds `prefix+shift+w` to the workflow overview below.
+
 The actions also run from the command line, with or without a key:
 
 ```bash
 herdr plugin action invoke open --plugin furkankly.zoetrope
 herdr plugin action invoke open-split --plugin furkankly.zoetrope
 herdr plugin action invoke open-tab --plugin furkankly.zoetrope
+herdr plugin action invoke open-workflow --plugin furkankly.zoetrope
 ```
+
+## Workflow overview
+
+`prefix+shift+w` opens `zoe workflow` in its own tab, for the run the focused
+pane belongs to. The run is joined on metadata a coordinator already records: a
+root Beads issue whose `worktree` is the pane's working directory. Nothing is
+inferred from the directory alone.
+
+| Situation | What opens |
+| --- | --- |
+| a root issue records this directory as its `worktree`, or failing that its `repository` | `zoe workflow <bead> --tracker <workspace> --worktree <dir>` |
+| `ZOE_WORKFLOW_BEAD` is set | that run |
+| no run for this directory, or no tracker | `zoe workflow`, which groups agents by Herdr place and claims no dependencies |
+
+Two environment variables override discovery, which is what a run on a
+dedicated tracker needs: `ZOE_WORKFLOW_BEAD` names the run root, and
+`ZOE_WORKFLOW_TRACKER` (or `BEADS_DIR`) names the Beads workspace. Export them
+in the panes a run uses, or the tab falls back to the agent overview.
+
+The tab stays until you close it, and the same key closes it. Inside it, `g`
+opens the selected stage's session graph and `f` focuses its terminal.
 
 ## When it cannot open a session
 
