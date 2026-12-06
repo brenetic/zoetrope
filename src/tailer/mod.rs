@@ -61,6 +61,8 @@ pub use opencode::OpencodeTarget;
 #[cfg(feature = "native")]
 use opencode::run_opencode;
 #[cfg(feature = "native")]
+pub(crate) use replay::build_replay;
+#[cfg(feature = "native")]
 use replay::run_replay;
 
 /// Requests the UI sends to the tailer task.

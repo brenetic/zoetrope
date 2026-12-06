@@ -10,6 +10,8 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
 
+use super::lanes::SessionEvents;
+
 /// Which overview the data supports.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OverviewMode {
@@ -44,6 +46,10 @@ pub struct Overview {
     pub tracker: Option<String>,
     pub stages: Vec<Stage>,
     pub groups: Vec<AgentGroup>,
+    /// The events of every session the run names and the viewer could read,
+    /// keyed by session id. The lanes layout folds these; the list layout only
+    /// reads the `activity` each stage carries.
+    pub events: BTreeMap<String, SessionEvents>,
     pub sources: Vec<SourceNote>,
     pub errors: Vec<String>,
     pub loaded_at: DateTime<Utc>,
@@ -59,6 +65,7 @@ impl Overview {
             tracker: None,
             stages: Vec::new(),
             groups: Vec::new(),
+            events: BTreeMap::new(),
             sources: Vec::new(),
             errors: Vec::new(),
             loaded_at: Utc::now(),
@@ -381,6 +388,7 @@ pub fn from_record(
         tracker: record.tracker.clone(),
         stages,
         groups: Vec::new(),
+        events: BTreeMap::new(),
         sources,
         errors,
         loaded_at: Utc::now(),
@@ -534,6 +542,7 @@ pub fn from_beads(
         tracker: scope.tracker,
         stages,
         groups: Vec::new(),
+        events: BTreeMap::new(),
         sources,
         errors,
         loaded_at: Utc::now(),
@@ -556,6 +565,7 @@ pub fn agent_overview(
         tracker: None,
         stages: Vec::new(),
         groups,
+        events: BTreeMap::new(),
         sources,
         errors,
         loaded_at: Utc::now(),

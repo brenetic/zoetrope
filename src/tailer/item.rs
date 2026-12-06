@@ -40,7 +40,7 @@ pub enum Timing {
 ///
 /// The whole `Vec<ReplayItem>` is handed to the App via `UiEvent::ReplayLoaded`;
 /// the App's `Timeline` owns it and folds a prefix up to the playhead.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct ReplayItem {
     pub(crate) timing: Timing,
     pub facts: Vec<Fact>,

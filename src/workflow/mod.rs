@@ -8,6 +8,7 @@
 //! The view never infers that two sessions are one workflow because their panes
 //! are adjacent or their working directories match.
 
+mod lanes;
 mod model;
 mod source;
 mod view;
