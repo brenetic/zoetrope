@@ -66,10 +66,9 @@ started yet has no row, a tool that had not finished is still running, and the
 agent and tool counts in each lane header fall to what was true then.
 
 A stage borrows activity only through the association the list layout uses. A
-missing, stale or conflicting stage is labelled that way in its lane header
-and shows no activity.
-
-## Where the data comes from
+missing or conflicting stage is labelled that way in its lane header and shows
+no activity. A stale stage is labelled `stale`; it shows its own session's
+activity when that session can still be read, and nothing when it cannot.
 
 ## Where the data comes from
 

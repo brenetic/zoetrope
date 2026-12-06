@@ -1531,4 +1531,37 @@ mod tests {
         assert_eq!(split_pane("w1:p2"), (TerminalKind::Pane, "w1:p2"));
         assert_eq!(split_pane("t7"), (TerminalKind::Terminal, "t7"));
     }
+    #[test]
+    fn the_workflow_doc_states_the_stale_rule_the_lanes_apply() {
+        const DOC: &str = include_str!("../../docs/WORKFLOW.md");
+        assert_eq!(
+            DOC.matches("## Where the data comes from").count(),
+            1,
+            "the section heading appears once"
+        );
+        // A stale stage whose session can still be read does draw rows. That
+        // is the accepted rule, so the document must not deny it.
+        let record = WorkflowRecord {
+            stages: vec![RecordStage {
+                id: "s".into(),
+                session: Some("a".into()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let readable = BTreeMap::from([(
+            "a".into(),
+            Activity {
+                provider: Some("claude".into()),
+                ..Default::default()
+            },
+        )]);
+        let out = from_record(&record, &[], &readable, Vec::new(), Vec::new());
+        assert_eq!(out.stages[0].association.state, AssociationState::Stale);
+        assert!(out.stages[0].activity_session().is_some());
+        assert!(
+            !DOC.contains("stale or conflicting stage is labelled that way in its lane header and shows no activity"),
+            "the doc says a stale stage shows no activity"
+        );
+    }
 }
