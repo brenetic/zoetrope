@@ -261,29 +261,30 @@ pub struct AgentActivity {
 }
 
 impl Activity {
-    /// Every agent with its depth below a root: a parent comes before its
-    /// children, and siblings keep the session's spawn order. An agent whose
-    /// parent is not in the tree is a root.
+    /// Every agent with its depth: a parent comes before its children, and
+    /// siblings keep the session's spawn order. An agent whose parent is not
+    /// in the tree is a root, and so is an agent that only reaches its parent
+    /// through itself.
     pub fn agent_tree(&self) -> Vec<(&AgentActivity, usize)> {
         let ids: BTreeSet<&str> = self.agents.iter().map(|a| a.id.as_str()).collect();
         let mut children: BTreeMap<&str, Vec<&AgentActivity>> = BTreeMap::new();
-        let mut stack = Vec::new();
         for agent in &self.agents {
-            match agent.parent.as_deref().filter(|p| ids.contains(*p)) {
-                Some(parent) => children.entry(parent).or_default().push(agent),
-                None => stack.push((agent, 0)),
+            if let Some(parent) = agent.parent.as_deref().filter(|p| ids.contains(*p)) {
+                children.entry(parent).or_default().push(agent);
             }
         }
-        stack.reverse();
         let mut out = Vec::with_capacity(self.agents.len());
         let mut seen = BTreeSet::new();
-        while let Some((agent, depth)) = stack.pop() {
-            if !seen.insert(agent.id.as_str()) {
-                continue;
-            }
-            out.push((agent, depth));
-            if let Some(siblings) = children.get(agent.id.as_str()) {
-                stack.extend(siblings.iter().rev().map(|child| (*child, depth + 1)));
+        for start in &self.agents {
+            let mut stack = vec![(start, 0)];
+            while let Some((agent, depth)) = stack.pop() {
+                if !seen.insert(agent.id.as_str()) {
+                    continue;
+                }
+                out.push((agent, depth));
+                if let Some(siblings) = children.get(agent.id.as_str()) {
+                    stack.extend(siblings.iter().rev().map(|child| (*child, depth + 1)));
+                }
             }
         }
         out
@@ -1655,16 +1656,31 @@ mod tests {
     }
 
     #[test]
-    fn agent_tree_ends_when_parents_form_a_cycle() {
+    fn agent_tree_keeps_agents_whose_parents_only_reach_each_other() {
         let agent = |id: &str, parent: &str| AgentActivity {
             id: id.to_string(),
             parent: Some(parent.to_string()),
             ..Default::default()
         };
-        let activity = Activity {
-            agents: vec![agent("x", "y"), agent("y", "x")],
-            ..Default::default()
+        let tree = |agents: Vec<AgentActivity>| {
+            Activity {
+                agents,
+                ..Default::default()
+            }
+            .agent_tree()
+            .into_iter()
+            .map(|(a, depth)| (a.id.to_string(), depth))
+            .collect::<Vec<_>>()
         };
-        assert!(activity.agent_tree().is_empty());
+        // `z` hangs off a cycle, so no walk from a parentless agent finds it.
+        assert_eq!(
+            tree(vec![agent("x", "y"), agent("y", "x"), agent("z", "x")]),
+            vec![
+                ("x".to_string(), 0),
+                ("y".to_string(), 1),
+                ("z".to_string(), 1)
+            ]
+        );
+        assert_eq!(tree(vec![agent("x", "x")]), vec![("x".to_string(), 0)]);
     }
 }
