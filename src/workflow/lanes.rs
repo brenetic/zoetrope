@@ -366,11 +366,14 @@ impl Lanes {
         }
     }
 
-    /// Follow the edge again.
+    /// Follow the edge again. The playhead goes to the newest event, as
+    /// [`replace`](Self::replace) puts it: the lanes are still drawn at the
+    /// wall clock, and a newest event dated ahead of that clock is not one the
+    /// playhead could pace towards.
     pub fn go_live(&mut self) {
         self.paused = false;
         self.clock.reset_pacing();
-        self.clock.cursor = self.live_edge();
+        self.clock.cursor = self.clock.head_ts();
         self.clock.follow_head = true;
     }
 
@@ -1051,5 +1054,57 @@ mod tests {
         lanes.replace(data(vec![grown]));
         assert_eq!(lanes.clock.cursor, Some(at("2026-12-05T10:00:03Z")));
         assert!(!lanes.following());
+    }
+
+    /// A session whose clock runs ahead of the viewer's: one tool an hour
+    /// ago, then one a minute from now and one tomorrow.
+    fn skewed_session() -> SessionEvents {
+        let now = Utc::now();
+        let tool_at = |offset: i64| {
+            let ts = now + chrono::Duration::seconds(offset);
+            ReplayItem::at(
+                Some(ts),
+                vec![Fact {
+                    agent: Some(MAIN_ID.to_string()),
+                    ts: Some(ts),
+                    kind: FactKind::ToolStart {
+                        call: offset.to_string(),
+                        name: "Bash".into(),
+                        summary: None,
+                    },
+                }],
+            )
+        };
+        SessionEvents::new(
+            "skewed".into(),
+            "claude".into(),
+            vec![tool_at(-3600), tool_at(60), tool_at(86_400)],
+        )
+    }
+
+    #[test]
+    fn going_live_with_a_future_dated_event_keeps_following() {
+        let mut lanes = super::tests::lanes(vec![skewed_session()]);
+        lanes.go_live();
+        assert!(
+            lanes.following(),
+            "the playhead sits at {} and the newest event at {}",
+            lanes.clock.cursor.unwrap(),
+            lanes.clock.head_ts().unwrap()
+        );
+        assert!(lanes.drawn_cursor().unwrap() <= Utc::now());
+    }
+
+    #[test]
+    fn advancing_at_a_live_edge_never_reaches_a_future_dated_event() {
+        let mut lanes = super::tests::lanes(vec![skewed_session()]);
+        lanes.go_live();
+        lanes.advance(std::time::Duration::from_secs(10));
+        assert_eq!(
+            lanes.model("skewed").unwrap().tool_count(),
+            1,
+            "only the tool that is not dated ahead of the viewer's clock"
+        );
+        assert!(lanes.following());
     }
 }
