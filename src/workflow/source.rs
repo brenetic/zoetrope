@@ -978,6 +978,11 @@ fn read_session(
     }
 }
 
+/// Transcript text reaches the overview as one line with credentials removed.
+fn redacted_line(text: &str) -> String {
+    redact(&first_line(text))
+}
+
 fn tool_state(state: session::ToolState) -> &'static str {
     match state {
         session::ToolState::Pending => "pending",
@@ -1000,18 +1005,17 @@ fn activity_from_model(model: &SessionModel, provider: &str) -> Activity {
         .spawn_order()
         .filter_map(|id| model.agent(id).map(|agent| (id, agent)))
         .map(|(id, agent)| {
-            let last_tool = agent.tool_calls().last();
+            // Latest by activity time, the rule the session's own tool uses;
+            // an older record that arrived last must not win.
+            let last_tool = agent.tool_calls().max_by_key(|t| t.end_ts.or(t.ts));
             AgentActivity {
                 id: id.to_string(),
                 parent: agent.parent.clone(),
                 kind: agent.kind.default_label(),
-                agent_type: agent.agent_type.clone(),
-                description: agent
-                    .description
-                    .as_deref()
-                    .map(|text| redact(&first_line(text))),
+                agent_type: agent.agent_type.as_deref().map(redacted_line),
+                description: agent.description.as_deref().map(redacted_line),
                 status: agent.status_word(),
-                model: agent.model.clone(),
+                model: agent.model.as_deref().map(redacted_line),
                 tool: last_tool.map(|t| t.name.clone()),
                 tool_state: last_tool.map(|t| tool_state(t.state)),
                 tool_count: agent.tool_calls().len(),
@@ -1028,7 +1032,7 @@ fn activity_from_model(model: &SessionModel, provider: &str) -> Activity {
             .map(|text| redact(&text)),
         tool: latest_tool.map(|t| t.name.clone()),
         tool_state: latest_tool.map(|t| tool_state(t.state).to_string()),
-        model: root.and_then(|a| a.model.clone()),
+        model: root.and_then(|a| a.model.as_deref()).map(redacted_line),
         updated_at: model.last_activity,
         agents,
     }
@@ -1490,7 +1494,7 @@ mod tests {
             FactKind::Agent {
                 kind: AgentKind::Subagent,
                 parent: Some(session::MAIN_ID.to_string()),
-                agent_type: Some("Explore".to_string()),
+                agent_type: Some("Explore token=abc123".to_string()),
                 description: Some("token=abc123 reads tests".to_string()),
                 spawned_by: Some("c2".to_string()),
                 interactive: false,
@@ -1517,8 +1521,22 @@ mod tests {
         ] {
             model.apply_fact(&fact("s1", &at(1), kind));
         }
-        model.recompute_group_status();
-        model.recompute_liveness(Some(now));
+        model.apply_fact(&fact(
+            "s1",
+            &at(3),
+            FactKind::Model("password=hunter2".to_string()),
+        ));
+        // An older call that arrives last must not become the agent's last tool.
+        model.apply_fact(&fact(
+            "s1",
+            &at(4),
+            FactKind::ToolStart {
+                call: "c4".to_string(),
+                name: "OldTool".to_string(),
+                summary: None,
+            },
+        ));
+        let model = SessionEvents::settled(model, Some(now));
 
         let activity = activity_from_model(&model, "claude");
         let ids: Vec<&str> = activity.agents.iter().map(|a| a.id.as_str()).collect();
@@ -1539,14 +1557,57 @@ mod tests {
 
         assert_eq!(sub.parent.as_deref(), Some("main"));
         assert_eq!(sub.kind, "subagent");
-        assert_eq!(sub.agent_type.as_deref(), Some("Explore"));
+        assert_eq!(sub.agent_type.as_deref(), Some("Explore [redacted]"));
         assert_eq!(sub.description.as_deref(), Some("[redacted] reads tests"));
         assert_eq!(sub.status, "running");
         assert_eq!(
             (sub.tool.as_deref(), sub.tool_state, sub.tool_count),
-            (Some("Read"), Some("error"), 1)
+            (Some("Read"), Some("error"), 2)
         );
         assert_eq!(sub.output_tokens, 30);
         assert_eq!(sub.last_activity, Some(at(1).parse().unwrap()));
+        assert_eq!(sub.model.as_deref(), Some("[redacted]"));
+    }
+
+    #[test]
+    fn a_quiet_child_settles_its_group_too() {
+        use crate::fact::{AgentKind, Fact, FactKind};
+
+        let mut model = SessionModel::new("s1".to_string());
+        for (id, kind, parent, ts) in [
+            ("wf-1", AgentKind::Group, session::MAIN_ID, None),
+            (
+                "c1",
+                AgentKind::Subagent,
+                "wf-1",
+                Some("2020-01-01T00:00:01Z"),
+            ),
+        ] {
+            model.apply_fact(&Fact {
+                agent: Some(id.to_string()),
+                // A group is born without a time of its own.
+                ts: ts.map(|t| t.parse().unwrap()),
+                kind: FactKind::Agent {
+                    kind,
+                    parent: Some(parent.to_string()),
+                    agent_type: None,
+                    description: None,
+                    spawned_by: None,
+                    interactive: false,
+                },
+            });
+        }
+        let model = SessionEvents::settled(model, Some(Utc::now()));
+
+        let activity = activity_from_model(&model, "claude");
+        let statuses: Vec<(&str, &str)> = activity
+            .agents
+            .iter()
+            .map(|a| (a.id.as_str(), a.status))
+            .collect();
+        assert_eq!(
+            statuses,
+            [("main", "active"), ("wf-1", "done"), ("c1", "done")]
+        );
     }
 }

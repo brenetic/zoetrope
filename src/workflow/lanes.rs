@@ -101,10 +101,12 @@ impl SessionEvents {
     }
 
     /// The model with liveness judged against `now`, as the session graph
-    /// derives it after a fold.
-    fn settled(mut model: SessionModel, now: Option<DateTime<Utc>>) -> SessionModel {
-        model.recompute_group_status();
+    /// derives it after a fold. Liveness settles each child first, so that a
+    /// workflow group then rolls up from the status its children end the
+    /// refresh with.
+    pub(crate) fn settled(mut model: SessionModel, now: Option<DateTime<Utc>>) -> SessionModel {
         model.recompute_liveness(now);
+        model.recompute_group_status();
         model
     }
 
