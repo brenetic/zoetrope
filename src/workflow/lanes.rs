@@ -188,7 +188,10 @@ impl Lanes {
         self.clock.load_replay(data.merged, 1.0);
         self.clock.replay = false;
         match self.clock.head_ts() {
-            None => {}
+            None => {
+                self.clock.cursor = cursor;
+                self.clock.follow_head = was_following;
+            }
             Some(_) if was_following => self.clock.cursor = self.clock.head_ts(),
             Some(start) => {
                 let cursor = cursor.unwrap_or(start);
@@ -1031,6 +1034,25 @@ mod tests {
             stepped > newest,
             "one step back landed at {stepped}, before the newest event at {newest}"
         );
+        assert!(!lanes.following());
+    }
+
+    #[test]
+    fn a_refresh_that_reads_nothing_keeps_a_parked_playhead() {
+        let mut lanes = lanes(vec![session_a()]);
+        lanes.seek(at("2026-12-05T10:00:03Z"));
+        lanes.replace(LaneData::default());
+        assert_eq!(lanes.clock.cursor, Some(at("2026-12-05T10:00:03Z")));
+        assert!(
+            !lanes.following(),
+            "an empty read leaves the playhead parked"
+        );
+
+        // The next good read must not carry it to the new edge.
+        let mut grown = session_a();
+        grown.items.push(prompt("2026-12-05T10:05:00Z"));
+        lanes.replace(data(vec![grown]));
+        assert_eq!(lanes.clock.cursor, Some(at("2026-12-05T10:00:03Z")));
         assert!(!lanes.following());
     }
 }
