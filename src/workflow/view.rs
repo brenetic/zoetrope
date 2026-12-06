@@ -40,6 +40,10 @@ const TEXT: Color = Color::White;
 /// row; the detail pane holds the whole tree.
 const TREE_ROWS: usize = 6;
 
+/// Levels past this one share the widest indent, so no row grows with the
+/// depth of the chain it hangs from.
+const AGENT_INDENT_MAX: usize = 10;
+
 pub async fn run(options: LoadOptions, refresh: Duration) -> Result<()> {
     let initial = tokio::task::spawn_blocking({
         let options = options.clone();
@@ -802,10 +806,13 @@ impl View {
     }
 
     fn draw_detail(&self, frame: &mut Frame, area: Rect) {
-        let lines = if self.overview.mode == OverviewMode::Workflow {
-            self.stage_detail()
+        let (hidden, rows) = self.detail_window(area.height);
+        let (lines, scroll) = if self.overview.mode == OverviewMode::Workflow {
+            let (lines, skipped) = self.stage_detail(hidden, rows);
+            // `skipped` never exceeds `hidden`, which came from the scroll.
+            (lines, self.detail_scroll.saturating_sub(skipped as u16))
         } else {
-            self.agent_detail()
+            (self.agent_detail(), self.detail_scroll)
         };
         let mut all = Vec::new();
         if !self.overview.errors.is_empty() {
@@ -826,14 +833,31 @@ impl View {
             Paragraph::new(all)
                 .block(block)
                 .wrap(Wrap { trim: true })
-                .scroll((self.detail_scroll, 0)),
+                .scroll((scroll, 0)),
             area,
         );
     }
 
-    fn stage_detail(&self) -> Vec<Line<'static>> {
+    /// The agent rows to build: how many of the stage's own lines are scrolled
+    /// past, and how many rows the pane holds.
+    fn detail_window(&self, height: u16) -> (usize, usize) {
+        // Error rows above the stage's rows, and the blank line after them.
+        let lead = match self.overview.errors.len() {
+            0 => 0,
+            errors => u16::try_from(errors + 1).unwrap_or(u16::MAX),
+        };
+        (
+            usize::from(self.detail_scroll.saturating_sub(lead)),
+            usize::from(height.saturating_sub(2)),
+        )
+    }
+
+    /// The stage's rows, holding only the agent rows that can be on screen
+    /// once `hidden` of its lines are scrolled past. Returns how many agent
+    /// rows were left out above them, so the caller scrolls by that much less.
+    fn stage_detail(&self, hidden: usize, height: usize) -> (Vec<Line<'static>>, usize) {
         let Some(stage) = self.selected_stage() else {
-            return vec![Line::from("select a stage")];
+            return (vec![Line::from("select a stage")], 0);
         };
         let mut out = vec![
             heading(&stage.name),
@@ -895,6 +919,7 @@ impl View {
         if let Some(task) = &stage.task {
             out.push(row("task", task));
         }
+        let mut skipped = 0;
         if let Some(activity) = &stage.activity {
             let state = activity.state.as_deref().unwrap_or("unknown");
             out.push(row("activity", state));
@@ -911,13 +936,15 @@ impl View {
             if let Some(ts) = activity.updated_at {
                 out.push(row("last activity", &age(ts)));
             }
-            if !activity.agents.is_empty() {
+            let tree = activity.agent_tree();
+            if !tree.is_empty() {
                 out.push(section("agents"));
-                for (agent, depth) in activity.agent_tree() {
+                skipped = hidden.saturating_sub(out.len()).min(tree.len());
+                for (agent, depth) in tree.iter().skip(skipped).take(height) {
                     let (glyph, colour) = agent_mark(agent.status);
                     let label = format!(
                         " {}{glyph} {:<14}  ",
-                        "  ".repeat(depth),
+                        "  ".repeat((*depth).min(AGENT_INDENT_MAX)),
                         truncate(agent_name(agent), 28)
                     );
                     out.push(Line::from(vec![
@@ -955,7 +982,7 @@ impl View {
             " Enter/click is not needed: this pane follows the selection",
             Style::default().fg(MUTED),
         )));
-        out
+        (out, skipped)
     }
 
     fn agent_detail(&self) -> Vec<Line<'static>> {
@@ -1809,7 +1836,6 @@ mod tests {
         assert_eq!(view.selected.as_deref(), Some("stage:late"));
     }
 
-
     fn text(line: &Line<'static>) -> String {
         line.spans.iter().map(|s| s.content.as_ref()).collect()
     }
@@ -1830,7 +1856,7 @@ mod tests {
         }
     }
 
-    fn tree_view(agents: Vec<AgentActivity>) -> View {
+    fn tree_view(depth: usize, agents: Vec<AgentActivity>) -> View {
         let mut overview = Overview::empty(OverviewMode::Workflow, "test");
         overview.stages.push(Stage {
             id: "build".into(),
@@ -1856,7 +1882,7 @@ mod tests {
                 ..Default::default()
             }),
             source: StageSource::Record,
-            depth: 0,
+            depth,
         });
         View::new(overview)
     }
@@ -1871,11 +1897,14 @@ mod tests {
 
     #[test]
     fn agent_rows_sit_under_their_stage_in_tree_order() {
-        let view = tree_view(vec![
-            agent("main", None, "active"),
-            agent("b", Some("main"), "running"),
-            agent("b1", Some("b"), "done"),
-        ]);
+        let view = tree_view(
+            0,
+            vec![
+                agent("main", None, "active"),
+                agent("b", Some("main"), "running"),
+                agent("b1", Some("b"), "done"),
+            ],
+        );
         let shown = rows(&view);
         assert_eq!(shown.len(), 4);
         assert_eq!(shown[0].0.as_deref(), Some("stage:build"));
@@ -1894,7 +1923,7 @@ mod tests {
     fn an_agent_with_no_recorded_activity_shows_no_silence() {
         let mut unknown = agent("main", None, "done");
         unknown.last_activity = None;
-        let shown = rows(&tree_view(vec![unknown]));
+        let shown = rows(&tree_view(0, vec![unknown]));
         assert!(shown[1].1.ends_with("done  Read (ok) ×2"), "{shown:?}");
     }
 
@@ -1903,7 +1932,7 @@ mod tests {
         let agents: Vec<_> = (0..9)
             .map(|i| agent(&format!("a{i}"), None, "done"))
             .collect();
-        let mut view = tree_view(agents);
+        let mut view = tree_view(0, agents);
         let shown = rows(&view);
         assert_eq!(shown.len(), 1 + TREE_ROWS + 1);
         assert!(
@@ -1912,7 +1941,12 @@ mod tests {
         );
 
         // The detail pane holds every agent.
-        let detail: Vec<String> = view.stage_detail().iter().map(text).collect();
+        let detail: Vec<String> = view
+            .stage_detail(0, usize::MAX)
+            .0
+            .iter()
+            .map(text)
+            .collect();
         assert!(detail.contains(&" agents".to_string()), "{detail:?}");
         assert_eq!(
             detail.iter().filter(|l| l.contains("✓ a")).count(),
@@ -1928,5 +1962,103 @@ mod tests {
         assert_eq!(rows(&view).len(), 1);
         view.handle(toggle);
         assert_eq!(rows(&view).len(), 1 + TREE_ROWS + 1);
+    }
+
+    /// A chain `a0 <- a1 <- ...`, each agent the child of the one before.
+    fn chain(count: usize) -> Vec<AgentActivity> {
+        let names: Vec<String> = (0..count).map(|i| format!("a{i}")).collect();
+        (0..count)
+            .map(|i| {
+                agent(
+                    &names[i],
+                    i.checked_sub(1).map(|p| names[p].as_str()),
+                    "done",
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn agent_rows_indent_under_a_nested_stage() {
+        // Three levels: the stage's own depth, then one under the stage.
+        let shown = rows(&tree_view(2, vec![agent("main", None, "done")]));
+        assert!(shown[1].1.starts_with("      ✓ main"), "{shown:?}");
+    }
+
+    #[test]
+    fn detail_rows_name_the_model_and_output_tokens() {
+        let mut rich = agent("main", None, "done");
+        rich.model = Some("m9".to_string());
+        rich.output_tokens = 512;
+        let (lines, _) = tree_view(0, vec![rich]).stage_detail(0, usize::MAX);
+        let detail: Vec<String> = lines.iter().map(text).collect();
+        assert!(
+            detail
+                .iter()
+                .any(|l| l.contains("m9") && l.contains("512 output tokens")),
+            "{detail:?}"
+        );
+    }
+
+    #[test]
+    fn detail_builds_only_the_agent_rows_near_the_scroll() {
+        let view = tree_view(0, chain(300));
+        let full: Vec<String> = view
+            .stage_detail(0, usize::MAX)
+            .0
+            .iter()
+            .map(text)
+            .collect();
+        // The rows above the agents: heading, outcome, association, activity.
+        let head = full.iter().position(|l| l.contains("✓ a")).unwrap();
+
+        let (lines, skipped) = view.stage_detail(head + 120, 10);
+        let shown: Vec<String> = lines
+            .iter()
+            .map(text)
+            .filter(|l| l.contains("✓ a"))
+            .collect();
+        assert_eq!(skipped, 120);
+        assert_eq!(shown.len(), 10, "{shown:?}");
+        assert!(shown[0].contains("✓ a120 "), "{shown:?}");
+        assert!(shown[9].contains("✓ a129 "), "{shown:?}");
+
+        // Scrolled past the header only, the tree still starts at its root.
+        assert_eq!(view.stage_detail(head - 1, 10).1, 0);
+
+        // Past the last agent the rows that follow the tree are still there.
+        let (lines, skipped) = view.stage_detail(head + 300, 10);
+        assert_eq!(skipped, 300);
+        assert!(
+            lines.iter().map(text).any(|l| l.contains("Enter/click")),
+            "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn deep_agents_stop_indenting_at_the_widest_level() {
+        let last = AGENT_INDENT_MAX + 19;
+        let (lines, _) = tree_view(0, chain(last + 1)).stage_detail(0, usize::MAX);
+        let deepest = lines
+            .iter()
+            .map(text)
+            .find(|l| l.contains(&format!("✓ a{last} ")))
+            .unwrap();
+        assert_eq!(
+            deepest.len() - deepest.trim_start().len(),
+            1 + 2 * AGENT_INDENT_MAX,
+            "{deepest:?}"
+        );
+    }
+
+    #[test]
+    fn the_detail_scroll_counts_only_the_rows_that_are_there() {
+        let mut view = tree_view(0, vec![agent("main", None, "done")]);
+        assert_eq!(view.detail_window(20), (0, 18));
+        view.detail_scroll = 5;
+        assert_eq!(view.detail_window(20), (5, 18));
+        // One error and the blank line after it scroll before the stage.
+        view.overview.errors = vec!["session a: unreadable".to_string()];
+        assert_eq!(view.detail_window(20), (3, 18));
     }
 }
