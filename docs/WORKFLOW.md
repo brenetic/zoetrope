@@ -27,8 +27,9 @@ herdr-app do tab.new --name workflow --folder "$PWD" \
 Add the bead id or flags to the array for a Beads run. In the Herdr terminal
 client, run the same command in a pane beside the agents.
 
-Keys: `j`/`k` move, `f` focus the explicitly associated Herdr terminal, `g`
-open the selected session graph, `r` read all sources again, `?` help, `q` quit.
+Keys: `j`/`k` move, `t` show or hide each stage's agent rows, `f` focus the
+explicitly associated Herdr terminal, `g` open the selected session graph, `r`
+read all sources again, `?` help, `q` quit.
 The view refreshes every five seconds, or as `--refresh` says.
 
 ## Lanes layout
@@ -78,11 +79,17 @@ The three sources keep their own responsibilities.
 | --- | --- | --- |
 | Beads, or a workflow record | stages, dependencies, recorded outcome, findings | live terminal activity |
 | Herdr Core, Herdr app, Herdr panes | terminal identity, place, agent label, live status | proof that a stage passed |
-| Zoetrope session readers | session status, latest prompt, latest tool, session events for the lanes | workflow membership |
+| Zoetrope session readers | session status, latest prompt, latest tool, each agent of the session's tree, session events for the lanes | workflow membership |
 
 A running terminal is live activity, not an outcome. A stage passes because the
 workflow record or Beads says so. The detail pane shows `outcome`, `activity`,
 and `association` as separate fields.
+
+Under each stage the list shows the session's agent tree: the root agent, every
+subagent and every workflow group, each indented under its parent with its
+status, last tool, tool count and how long it has been silent. A stage shows at
+most six agent rows and counts the rest; the detail pane lists the whole tree
+with each agent's model and output tokens.
 
 ## Beads
 
@@ -229,8 +236,8 @@ returns to the workflow overview and resumes its refresh.
 - Every source read is local and read-only. No prompts, permissions, pane
   closes, tracker writes, commits, pushes or PR automation.
 - The viewer sends nothing to a remote service. Transcript text is reduced to a
-  one-line prompt and a tool name; process output and credentials are not
-  copied into the overview.
+  one-line prompt, a tool name and a one-line task description per agent;
+  process output and credentials are not copied into the overview.
 - Session and process text is untrusted display data. Newlines are flattened,
   and long values are truncated by the renderer.
 - Git and PR references are shown only when already recorded (`external_ref` or
