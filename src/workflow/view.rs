@@ -1557,6 +1557,59 @@ mod tests {
     }
 
     #[test]
+    fn an_event_dated_ahead_of_the_viewer_does_not_break_the_lane() {
+        use crate::fact::{Fact, FactKind};
+        use crate::state::session::MAIN_ID;
+        let now = chrono::Utc::now();
+        let ev = |ts, kind| {
+            crate::tailer::ReplayItem::at(
+                Some(ts),
+                vec![Fact {
+                    agent: Some(MAIN_ID.into()),
+                    ts: Some(ts),
+                    kind,
+                }],
+            )
+        };
+        let events = SessionEvents::new(
+            "skewed".into(),
+            "claude".into(),
+            vec![
+                ev(
+                    now - chrono::Duration::seconds(60),
+                    FactKind::ToolStart {
+                        call: "past".into(),
+                        name: "Bash".into(),
+                        summary: None,
+                    },
+                ),
+                ev(
+                    now + chrono::Duration::seconds(60),
+                    FactKind::ToolStart {
+                        call: "future".into(),
+                        name: "Bash".into(),
+                        summary: None,
+                    },
+                ),
+            ],
+        );
+        let mut view = View::new(workflow_with(vec![events]));
+        view.toggle_layout();
+        let lines = view.lane_lines(60, 60);
+        let headers: Vec<String> = lines
+            .iter()
+            .map(|(_, line)| line.to_string())
+            .filter(|text| text.contains("tool"))
+            .collect();
+        assert_eq!(headers.len(), 1, "the lane has one header");
+        assert!(
+            headers[0].contains("1 tool"),
+            "the lane shows the run as of now, without the event still to come: {}",
+            headers[0]
+        );
+    }
+
+    #[test]
     fn the_list_layout_leaves_the_lane_data_with_the_snapshot() {
         let mut view = View::new(workflow_with(vec![SessionEvents::new(
             "a".into(),

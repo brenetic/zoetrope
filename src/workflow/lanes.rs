@@ -277,7 +277,7 @@ impl Lanes {
         // That instant precedes the newest event when a session's clock runs
         // ahead of the viewer's.
         let cursor = match (self.clock.cursor, self.drawn_cursor()) {
-            (Some(cursor), Some(_)) => Some(cursor),
+            (Some(cursor), Some(drawn)) => Some(cursor.min(drawn)),
             (cursor, _) => cursor,
         };
         let model = Self::folded(events, &mut self.folds, cursor);
@@ -441,7 +441,9 @@ impl Track {
         if span <= 0 || self.width < 2 {
             return 0;
         }
-        let offset = (ts.max(self.start) - self.start).num_milliseconds();
+        let offset = (ts.max(self.start) - self.start)
+            .num_milliseconds()
+            .min(span);
         ((offset as f64 / span as f64) * (self.width - 1) as f64).round() as usize
     }
 }
@@ -964,5 +966,12 @@ mod tests {
         };
         assert_eq!(seek_to(&mut lanes, STRIDE), STRIDE as u64);
         assert_eq!(seek_to(&mut lanes, STRIDE + 2), (STRIDE + 2) as u64);
+    }
+
+    #[test]
+    fn track_columns_clamp_an_instant_past_the_end() {
+        let track = Track::new(at("2026-12-05T10:00:00Z"), at("2026-12-05T10:01:00Z"), 61);
+        assert_eq!(track.column(at("2026-12-05T11:00:00Z")), 60);
+        assert_eq!(track.column(at("2026-12-05T10:01:00Z")), 60);
     }
 }
