@@ -218,8 +218,9 @@ impl TerminalSource {
     }
 }
 
-/// A short projection of a Zoetrope session. It keeps the latest prompt, status
-/// and tool, not the transcript.
+/// A short projection of a Zoetrope session. It keeps the latest prompt, the
+/// root agent's status and tool, and one [`AgentActivity`] per agent in the
+/// session's tree, not the transcript.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Activity {
     pub provider: Option<String>,
@@ -229,6 +230,64 @@ pub struct Activity {
     pub tool_state: Option<String>,
     pub model: Option<String>,
     pub updated_at: Option<DateTime<Utc>>,
+    /// Every agent of the session, in spawn order.
+    pub agents: Vec<AgentActivity>,
+}
+
+/// One agent of a session's tree: the root, a subagent, or a workflow group
+/// whose status rolls up from its children.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AgentActivity {
+    /// Node id: `"main"`, an agent id, or a workflow id.
+    pub id: String,
+    /// Node id of the parent, when the session recorded one.
+    pub parent: Option<String>,
+    /// `agent`, `subagent` or `workflow`.
+    pub kind: &'static str,
+    /// What the provider called the agent, such as `general-purpose`.
+    pub agent_type: Option<String>,
+    /// One line of the agent's task, with credentials removed.
+    pub description: Option<String>,
+    /// `active`, `running`, `idle`, `done`, `failed` or `stopped`.
+    pub status: &'static str,
+    pub model: Option<String>,
+    pub tool: Option<String>,
+    /// `pending`, `ok` or `error`.
+    pub tool_state: Option<&'static str>,
+    pub tool_count: usize,
+    pub output_tokens: u64,
+    /// When the agent itself last produced a record.
+    pub last_activity: Option<DateTime<Utc>>,
+}
+
+impl Activity {
+    /// Every agent with its depth below a root: a parent comes before its
+    /// children, and siblings keep the session's spawn order. An agent whose
+    /// parent is not in the tree is a root.
+    pub fn agent_tree(&self) -> Vec<(&AgentActivity, usize)> {
+        let ids: BTreeSet<&str> = self.agents.iter().map(|a| a.id.as_str()).collect();
+        let mut children: BTreeMap<&str, Vec<&AgentActivity>> = BTreeMap::new();
+        let mut stack = Vec::new();
+        for agent in &self.agents {
+            match agent.parent.as_deref().filter(|p| ids.contains(*p)) {
+                Some(parent) => children.entry(parent).or_default().push(agent),
+                None => stack.push((agent, 0)),
+            }
+        }
+        stack.reverse();
+        let mut out = Vec::with_capacity(self.agents.len());
+        let mut seen = BTreeSet::new();
+        while let Some((agent, depth)) = stack.pop() {
+            if !seen.insert(agent.id.as_str()) {
+                continue;
+            }
+            out.push((agent, depth));
+            if let Some(siblings) = children.get(agent.id.as_str()) {
+                stack.extend(siblings.iter().rev().map(|child| (*child, depth + 1)));
+            }
+        }
+        out
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -919,9 +978,8 @@ pub fn format_elapsed(secs: i64) -> String {
     }
 }
 
-fn first_line(text: &str) -> String {
+pub(crate) fn first_line(text: &str) -> String {
     text.lines()
-        .map(str::trim)
         .find(|l| !l.is_empty())
         .unwrap_or("")
         .chars()
@@ -1083,6 +1141,7 @@ mod tests {
             tool_state: Some("pending".to_string()),
             model: Some("gpt-5".to_string()),
             updated_at: Some(Utc::now()),
+            agents: Vec::new(),
         }
     }
 
@@ -1563,5 +1622,49 @@ mod tests {
             !DOC.contains("stale or conflicting stage is labelled that way in its lane header and shows no activity"),
             "the doc says a stale stage shows no activity"
         );
+    }
+
+    #[test]
+    fn agent_tree_places_each_child_under_its_parent() {
+        let agent = |id: &str, parent: Option<&str>| AgentActivity {
+            id: id.to_string(),
+            parent: parent.map(str::to_string),
+            ..Default::default()
+        };
+        // Spawn order interleaves two branches, and `orphan` names a parent
+        // that the tree does not hold.
+        let activity = Activity {
+            agents: vec![
+                agent("main", None),
+                agent("b", Some("main")),
+                agent("orphan", Some("gone")),
+                agent("a", Some("main")),
+                agent("b1", Some("b")),
+            ],
+            ..Default::default()
+        };
+        let tree: Vec<(&str, usize)> = activity
+            .agent_tree()
+            .into_iter()
+            .map(|(a, depth)| (a.id.as_str(), depth))
+            .collect();
+        assert_eq!(
+            tree,
+            vec![("main", 0), ("b", 1), ("b1", 2), ("a", 1), ("orphan", 0)]
+        );
+    }
+
+    #[test]
+    fn agent_tree_ends_when_parents_form_a_cycle() {
+        let agent = |id: &str, parent: &str| AgentActivity {
+            id: id.to_string(),
+            parent: Some(parent.to_string()),
+            ..Default::default()
+        };
+        let activity = Activity {
+            agents: vec![agent("x", "y"), agent("y", "x")],
+            ..Default::default()
+        };
+        assert!(activity.agent_tree().is_empty());
     }
 }

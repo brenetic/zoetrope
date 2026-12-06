@@ -910,7 +910,8 @@ fn session_source(activities: &BTreeMap<String, Activity>, stages: usize) -> Sou
     }
 }
 
-/// Load one session and reduce it to its latest prompt, status and tool.
+/// Load one session and reduce it to its latest prompt, the status and tool of
+/// each agent in its tree, and when each last acted.
 pub fn load_activity(session_id: &str, provider_hint: Option<&str>) -> Result<Activity> {
     let events = load_session(session_id, provider_hint)?;
     Ok(activity_from_model(
@@ -977,6 +978,14 @@ fn read_session(
     }
 }
 
+fn tool_state(state: session::ToolState) -> &'static str {
+    match state {
+        session::ToolState::Pending => "pending",
+        session::ToolState::Ok => "ok",
+        session::ToolState::Err => "error",
+    }
+}
+
 fn activity_from_model(model: &SessionModel, provider: &str) -> Activity {
     let root = model
         .agent(session::MAIN_ID)
@@ -987,6 +996,30 @@ fn activity_from_model(model: &SessionModel, provider: &str) -> Activity {
         .filter_map(|id| model.agent(id))
         .flat_map(|agent| agent.tool_calls())
         .max_by_key(|t| t.end_ts.or(t.ts));
+    let agents = model
+        .spawn_order()
+        .filter_map(|id| model.agent(id).map(|agent| (id, agent)))
+        .map(|(id, agent)| {
+            let last_tool = agent.tool_calls().last();
+            AgentActivity {
+                id: id.to_string(),
+                parent: agent.parent.clone(),
+                kind: agent.kind.default_label(),
+                agent_type: agent.agent_type.clone(),
+                description: agent
+                    .description
+                    .as_deref()
+                    .map(|text| redact(&first_line(text))),
+                status: agent.status_word(),
+                model: agent.model.clone(),
+                tool: last_tool.map(|t| t.name.clone()),
+                tool_state: last_tool.map(|t| tool_state(t.state)),
+                tool_count: agent.tool_calls().len(),
+                output_tokens: agent.output_tokens,
+                last_activity: agent.last_ts,
+            }
+        })
+        .collect();
     Activity {
         provider: Some(provider.to_string()),
         state: root.map(|a| a.status_word().to_string()),
@@ -994,13 +1027,10 @@ fn activity_from_model(model: &SessionModel, provider: &str) -> Activity {
             .or_else(|| root.and_then(|a| a.description.clone()))
             .map(|text| redact(&text)),
         tool: latest_tool.map(|t| t.name.clone()),
-        tool_state: latest_tool.map(|t| match t.state {
-            session::ToolState::Pending => "pending".to_string(),
-            session::ToolState::Ok => "ok".to_string(),
-            session::ToolState::Err => "error".to_string(),
-        }),
+        tool_state: latest_tool.map(|t| tool_state(t.state).to_string()),
         model: root.and_then(|a| a.model.clone()),
         updated_at: model.last_activity,
+        agents,
     }
 }
 
@@ -1398,5 +1428,125 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn activity_keeps_every_agent_of_the_tree() {
+        use crate::fact::{AgentKind, Fact, FactKind};
+
+        let now = Utc::now();
+        let at = |secs_ago: i64| (now - chrono::Duration::seconds(secs_ago)).to_rfc3339();
+        let fact = |agent: &str, ts: &str, kind: FactKind| Fact {
+            agent: Some(agent.to_string()),
+            ts: Some(ts.parse().unwrap()),
+            kind,
+        };
+        let mut model = SessionModel::new("s1".to_string());
+        for kind in [
+            FactKind::Model("m1".to_string()),
+            FactKind::Tokens {
+                output: 120,
+                dedup: None,
+            },
+            FactKind::ToolStart {
+                call: "c1".to_string(),
+                name: "Bash".to_string(),
+                summary: None,
+            },
+        ] {
+            model.apply_fact(&fact(session::MAIN_ID, &at(20), kind));
+        }
+        model.apply_fact(&fact(
+            session::MAIN_ID,
+            &at(19),
+            FactKind::ToolEnd {
+                call: "c1".to_string(),
+                outcome: crate::fact::Outcome::Ok,
+            },
+        ));
+        for kind in [
+            FactKind::Spawn {
+                call: "c2".to_string(),
+            },
+            FactKind::ToolStart {
+                call: "c2".to_string(),
+                name: "Agent".to_string(),
+                summary: None,
+            },
+        ] {
+            model.apply_fact(&fact(session::MAIN_ID, &at(10), kind));
+        }
+        model.apply_fact(&fact(
+            session::MAIN_ID,
+            &at(8),
+            FactKind::ToolEnd {
+                call: "c2".to_string(),
+                outcome: crate::fact::Outcome::Ok,
+            },
+        ));
+        model.apply_fact(&fact(
+            "s1",
+            &at(9),
+            FactKind::Agent {
+                kind: AgentKind::Subagent,
+                parent: Some(session::MAIN_ID.to_string()),
+                agent_type: Some("Explore".to_string()),
+                description: Some("token=abc123 reads tests".to_string()),
+                spawned_by: Some("c2".to_string()),
+                interactive: false,
+            },
+        ));
+        model.apply_fact(&fact(
+            "s1",
+            &at(5),
+            FactKind::ToolStart {
+                call: "c3".to_string(),
+                name: "Read".to_string(),
+                summary: None,
+            },
+        ));
+        for kind in [
+            FactKind::ToolEnd {
+                call: "c3".to_string(),
+                outcome: crate::fact::Outcome::Err,
+            },
+            FactKind::Tokens {
+                output: 30,
+                dedup: None,
+            },
+        ] {
+            model.apply_fact(&fact("s1", &at(1), kind));
+        }
+        model.recompute_group_status();
+        model.recompute_liveness(Some(now));
+
+        let activity = activity_from_model(&model, "claude");
+        let ids: Vec<&str> = activity.agents.iter().map(|a| a.id.as_str()).collect();
+        assert_eq!(ids, ["main", "s1"]);
+        let [main, sub] = &activity.agents[..] else {
+            unreachable!("two agents were checked above");
+        };
+        assert_eq!(main.parent, None);
+        assert_eq!(main.kind, "agent");
+        assert_eq!(main.status, "active");
+        assert_eq!(main.model.as_deref(), Some("m1"));
+        assert_eq!(
+            (main.tool.as_deref(), main.tool_state, main.tool_count),
+            (Some("Agent"), Some("ok"), 2)
+        );
+        assert_eq!(main.output_tokens, 120);
+        assert_eq!(main.last_activity, Some(at(8).parse().unwrap()));
+
+        assert_eq!(sub.parent.as_deref(), Some("main"));
+        assert_eq!(sub.kind, "subagent");
+        assert_eq!(sub.agent_type.as_deref(), Some("Explore"));
+        assert_eq!(sub.description.as_deref(), Some("[redacted] reads tests"));
+        assert_eq!(sub.status, "running");
+        assert_eq!(
+            (sub.tool.as_deref(), sub.tool_state, sub.tool_count),
+            (Some("Read"), Some("error"), 1)
+        );
+        assert_eq!(sub.output_tokens, 30);
+        assert_eq!(sub.last_activity, Some(at(1).parse().unwrap()));
     }
 }
