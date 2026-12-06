@@ -14,12 +14,13 @@ set -euo pipefail
 
 herdr="${HERDR_BIN_PATH:-herdr}"
 ctx="${HERDR_PLUGIN_CONTEXT_JSON:-{\}}"
-title="zoetrope"
+title="${4:-zoetrope}"
 placement="${2:-overlay}"
+entrypoint="${3:-graph}"
 
 case "${1:-open}" in
   open) ;;
-  *) printf 'usage: pane.sh open [overlay|popup|split|tab|zoomed]\n' >&2; exit 2 ;;
+  *) printf 'usage: pane.sh open [overlay|split|tab|zoomed] [entrypoint] [title]\n' >&2; exit 2 ;;
 esac
 
 if command -v jq >/dev/null 2>&1; then
@@ -36,5 +37,5 @@ fi
 
 exec "$herdr" plugin pane open \
   --plugin "${HERDR_PLUGIN_ID:-furkankly.zoetrope}" \
-  --entrypoint graph \
+  --entrypoint "$entrypoint" \
   --placement "$placement"

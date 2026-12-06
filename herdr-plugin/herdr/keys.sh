@@ -17,15 +17,16 @@ begin="# >>> $plugin keys (managed: \`setup-keys\` writes this block, \`remove-k
 end="# <<< $plugin keys"
 
 # Where the graph opens is a standing preference, not a per-press decision, so
-# one key is bound and the other placements are written into the same block as
-# comments. Switching is uncommenting a binding, or changing `open` to
-# `open-tab` in the one that is live. Each key sits next to the Herdr default
-# that does the same thing to a pane: prefix+z zooms, prefix+v splits,
-# prefix+c opens a tab.
+# one key is bound for it and the other placements are written into the same
+# block as comments. The workflow overview is a different view rather than
+# another placement, so it gets a key of its own. Each key sits next to the
+# Herdr default that does the same thing to a pane: prefix+z zooms, prefix+v
+# splits, prefix+c opens a tab.
 #
 # key | action id | description
 bindings=(
   "prefix+shift+z|open|zoetrope: session graph (overlay)"
+  "prefix+shift+w|open-workflow|zoetrope: workflow overview (tab)"
 )
 alternates=(
   "prefix+shift+v|open-split|zoetrope: session graph (split)"
@@ -129,7 +130,7 @@ case "${1:-}" in
       fail "The written config did not pass \`herdr config check\`; restored $path from the backup."
     fi
     reload
-    msg="Bound $installed in $path (backup: $path.zoetrope-backup). Focus an agent pane and press ${installed%% *}. The split and tab placements are in the same block, commented out."
+    msg="Bound $installed in $path (backup: $path.zoetrope-backup). Focus an agent pane and press one of them. The other graph placements are in the same block, commented out."
     [ -z "$skipped" ] || msg="$msg Left $skipped alone, already bound there."
     say "$msg"
     ;;

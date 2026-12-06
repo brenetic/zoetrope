@@ -36,6 +36,14 @@ title = "zoetrope"
 placement = "overlay"
 command = ["bash", "herdr/open.sh"]
 
+# The workflow overview is a run-level view rather than a glance at one pane, so
+# it opens as a tab that stays until it is closed.
+[[panes]]
+id = "workflow"
+title = "zoetrope workflow"
+placement = "tab"
+command = ["bash", "herdr/workflow.sh"]
+
 [[actions]]
 id = "open"
 title = "zoetrope: session graph (overlay)"
@@ -58,6 +66,15 @@ title = "zoetrope: session graph (tab)"
 description = "Open the focused agent's session as a flow graph in its own tab. Full size, one tab switch from the agent."
 contexts = ["pane", "workspace"]
 command = ["bash", "herdr/pane.sh", "open", "tab"]
+
+# The run the focused pane belongs to, joined on the metadata a coordinator
+# records: a root issue whose `worktree` is the pane's directory.
+[[actions]]
+id = "open-workflow"
+title = "zoetrope: workflow overview (tab)"
+description = "Open the workflow overview for the Beads run the focused pane belongs to, in its own tab. With no run recorded for that directory it shows agents grouped by Herdr place. The same key closes it."
+contexts = ["pane", "workspace"]
+command = ["bash", "herdr/pane.sh", "open", "tab", "workflow", "zoetrope workflow"]
 
 # Herdr binds keys only from the user's config, so the default key is installed
 # by an action: one marker-fenced block, removable by the sibling action.

@@ -31,12 +31,18 @@ zoe --provider <agent> --follow <id>
 `--provider` narrows the lookup to the agent Herdr named. `--follow` is right
 by definition here, since the pane's agent is running.
 
+The workflow pane resolves a different thing by the same rule: the run the pane
+belongs to, joined on a root Beads issue whose recorded `worktree` is the pane's
+directory. That is metadata a coordinator writes, not a guess, and the pane says
+which rule matched before it starts.
+
 ## 2. The three scripts
 
 | Script | Role |
 |---|---|
-| `herdr/pane.sh` | all three actions (`open`, `open-split`, `open-tab`), differing only in the placement they pass. Opens the graph pane, or closes it when the graph is the focused pane, which is what makes the key a toggle |
-| `herdr/open.sh` | the pane command. Resolves the session and execs `zoe` |
+| `herdr/pane.sh` | all four actions (`open`, `open-split`, `open-tab`, `open-workflow`), differing only in the placement, entrypoint and title they pass. Opens the pane, or closes it when it is the focused pane, which is what makes the key a toggle |
+| `herdr/open.sh` | the graph pane command. Resolves the session and execs `zoe` |
+| `herdr/workflow.sh` | the workflow pane command. Resolves the Beads run for the pane it was opened from, and execs `zoe workflow` |
 | `herdr/resolve.sh` | asks `pane.get` about the focused pane, prints `<agent> <session-id>`, or exits with the reason |
 | `herdr/keys.sh` | the `setup-keys` / `remove-keys` actions |
 | `herdr/ensure-zoe.sh` | the `[[build]]` step: is a usable `zoe` on `PATH` |
@@ -75,10 +81,12 @@ refuses to touch a file that does not already pass `herdr config check`, backs
 it up, writes one marker-fenced block, validates the result and restores the
 backup if it does not parse, then reloads the running Herdr.
 
-It binds one key. Where the graph opens is a standing preference rather than a
-per-press decision, so claiming three chords of a shared keyspace to express it
-would be a poor trade. The other two placements are written into the same block
-as commented bindings, which documents them where the user will look.
+It binds two keys: one for the graph, one for the workflow overview. Where the
+graph opens is a standing preference rather than a per-press decision, so
+claiming three chords of a shared keyspace to express it would be a poor trade.
+The other two placements are written into the same block as commented bindings,
+which documents them where the user will look. The workflow overview is a
+different view rather than another placement, so it takes a key of its own.
 
 ## 4. Versions
 
@@ -156,6 +164,11 @@ herdr pane list | jq '.result.panes[] | {pane_id, agent, agent_session}'
 `jq`, so they can be exercised without Herdr by putting a stub `herdr` on
 `PATH` that prints a canned `pane.get` response and setting
 `HERDR_PLUGIN_CONTEXT_JSON` to `{"focused_pane_id":"w1:p1"}`.
+
+`herdr/workflow.sh` reads no Herdr state at all beyond
+`HERDR_PLUGIN_CONTEXT_JSON`, so it needs neither Herdr nor a stub `herdr`: set
+`focused_pane_cwd` in the context, put a stub `zoe` on `PATH` that prints its
+arguments, and check which run it resolves.
 
 Anything asserted here about Herdr's shapes came from the schema or a live
 response, never from memory. Keep it that way: the field names are close enough
