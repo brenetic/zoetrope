@@ -262,7 +262,7 @@ impl View {
         match self.overview.mode {
             OverviewMode::Workflow => {
                 let stages = &self.overview.stages;
-                if false && self.showing_lanes() {
+                if self.showing_lanes() {
                     self.lanes
                         .lane_order(stages)
                         .iter()
@@ -1556,6 +1556,10 @@ mod tests {
         out
     }
 
+    fn key(code: KeyCode) -> Event {
+        Event::Key(crossterm::event::KeyEvent::new(code, KeyModifiers::NONE))
+    }
+
     #[test]
     fn an_event_dated_ahead_of_the_viewer_does_not_break_the_lane() {
         use crate::fact::{Fact, FactKind};
@@ -1636,5 +1640,53 @@ mod tests {
         )]));
         assert!(view.overview.lanes.is_none());
         assert!(view.lanes.model("c").is_some());
+    }
+
+    #[test]
+    fn j_and_k_move_between_lanes_in_the_order_they_are_drawn() {
+        let stage = |id: &str, depends_on: &[&str]| RecordStage {
+            id: id.into(),
+            name: Some(id.into()),
+            depends_on: depends_on.iter().map(|s| s.to_string()).collect(),
+            ..Default::default()
+        };
+        let mut late = stage("late", &[]);
+        late.started_at = Some("2026-12-05T10:00:00Z".into());
+        let mut early = stage("early", &[]);
+        early.started_at = Some("2026-12-05T09:00:00Z".into());
+        // Row order: late, early, child. Lane order: early, late, child.
+        let record = WorkflowRecord {
+            stages: vec![late, early, stage("child", &["late"])],
+            ..Default::default()
+        };
+        let mut view = View::new(from_record(
+            &record,
+            &[],
+            &BTreeMap::new(),
+            Vec::new(),
+            Vec::new(),
+        ));
+        view.toggle_layout();
+        assert_eq!(view.selected.as_deref(), Some("stage:late"));
+
+        view.handle(key(KeyCode::Char('j')));
+        assert_eq!(
+            view.selected.as_deref(),
+            Some("stage:child"),
+            "one lane down"
+        );
+        view.handle(key(KeyCode::Char('k')));
+        assert_eq!(view.selected.as_deref(), Some("stage:late"), "one lane up");
+        view.handle(key(KeyCode::Char('k')));
+        assert_eq!(
+            view.selected.as_deref(),
+            Some("stage:early"),
+            "the top lane"
+        );
+
+        // The list layout still moves in row order.
+        view.toggle_layout();
+        view.handle(key(KeyCode::Char('k')));
+        assert_eq!(view.selected.as_deref(), Some("stage:late"));
     }
 }
