@@ -89,7 +89,7 @@ impl SessionEvents {
         // Rung `r` holds the first `(r + 1) * STRIDE` items, so the fold
         // resumes after them.
         let (mut model, from) = match (due / STRIDE).checked_sub(1) {
-            Some(r) => (self.rungs[r].clone(), r * STRIDE),
+            Some(r) => (self.rungs[r].clone(), (r + 1) * STRIDE),
             None => (SessionModel::new(self.session.clone()), 0),
         };
         for item in &self.items[from..due] {
@@ -911,5 +911,58 @@ mod tests {
             assert_eq!(stage.association.state, AssociationState::Conflict);
             assert_eq!(stage.activity_session(), None);
         }
+    }
+
+    /// A session long enough that a seek below its end resumes from a rung.
+    fn long_session() -> SessionEvents {
+        let start = at("2026-12-05T10:00:00Z");
+        let items: Vec<ReplayItem> = (0..STRIDE + 5)
+            .map(|i| {
+                let ts = start + chrono::Duration::milliseconds(2 * i as i64);
+                ReplayItem::at(
+                    Some(ts),
+                    vec![Fact {
+                        agent: Some(MAIN_ID.to_string()),
+                        ts: Some(ts),
+                        // Ten tokens each. A re-applied item would count twice.
+                        kind: FactKind::Tokens {
+                            output: 10,
+                            dedup: None,
+                        },
+                    }],
+                )
+            })
+            .collect();
+        SessionEvents::new("long".into(), "claude".into(), items)
+    }
+
+    #[test]
+    fn a_fold_past_the_first_rung_resumes_after_that_rung() {
+        let events = long_session();
+        // Each item states ten tokens, so the token count is ten per item.
+        let tokens = |model: &SessionModel| model.agent(MAIN_ID).unwrap().output_tokens;
+        assert_eq!(tokens(&events.fold(STRIDE)), 10 * STRIDE as u64);
+        assert_eq!(tokens(&events.fold(STRIDE + 1)), 10 * (STRIDE as u64 + 1));
+        assert_eq!(tokens(&events.whole_at(None)), 10 * (STRIDE as u64 + 5));
+    }
+
+    #[test]
+    fn a_seek_into_a_long_session_shows_its_own_events_once() {
+        let mut lanes = lanes(vec![long_session()]);
+        let seek_to = |lanes: &mut Lanes, items: usize| {
+            // One millisecond before item `items`, so exactly `items` are due.
+            let ts =
+                at("2026-12-05T10:00:00Z") + chrono::Duration::milliseconds(2 * items as i64 - 1);
+            lanes.seek(ts);
+            lanes
+                .model("long")
+                .unwrap()
+                .agent(MAIN_ID)
+                .unwrap()
+                .output_tokens
+                / 10
+        };
+        assert_eq!(seek_to(&mut lanes, STRIDE), STRIDE as u64);
+        assert_eq!(seek_to(&mut lanes, STRIDE + 2), (STRIDE + 2) as u64);
     }
 }
